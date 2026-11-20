@@ -1,0 +1,93 @@
+package com.ironvault.app
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** Helpers for the Secret Key: 160 random bits shown as 8 groups of 4 letters/digits. */
+object SecretKeys {
+    const val LENGTH = 20
+
+    fun generate(): ByteArray = VaultCrypto.randomBytes(LENGTH)
+
+    fun format(sk: ByteArray): String = Totp.encodeBase32(sk).chunked(4).joinToString("-")
+
+    fun parse(text: String): ByteArray? {
+        val cleaned = text.uppercase().filter { it.isLetterOrDigit() }
+        if (cleaned.length != 32) return null
+        val bytes = Totp.decodeBase32(cleaned) ?: return null
+        return if (bytes.size == LENGTH) bytes else null
+    }
+}
+
+/**
+ * Keeps the Secret Key on THIS phone, encrypted by a hardware Keystore key.
+ * It is never written into the vault file or into backups.
+ */
+object DeviceSecret {
+    private const val ALIAS = "ironvault_secret_key_wrap"
+
+    private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    private fun getOrCreateKey(): SecretKey {
+        val ks = keyStore()
+        if (!ks.containsAlias(ALIAS)) {
+            val spec = KeyGenParameterSpec.Builder(
+                ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            kg.init(spec)
+            kg.generateKey()
+        }
+        return ks.getKey(ALIAS, null) as SecretKey
+    }
+
+    fun save(file: File, sk: ByteArray) {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = c.iv
+        val blob = iv + c.doFinal(sk)
+        val tmp = File(file.path + ".tmp")
+        tmp.writeBytes(blob)
+        Files.move(
+            tmp.toPath(), file.toPath(),
+            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
+        )
+    }
+
+    fun load(file: File): ByteArray? {
+        if (!file.exists()) return null
+        return try {
+            val blob = file.readBytes()
+            val key = keyStore().getKey(ALIAS, null) as? SecretKey ?: return null
+            val c = Cipher.getInstance("AES/GCM/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob, 0, 12))
+            c.doFinal(blob, 12, blob.size - 12)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun delete(file: File) {
+        file.delete()
+        File(file.path + ".tmp").delete()
+        try {
+            val ks = keyStore()
+            if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+        } catch (e: Exception) {
+            // ignore
+        }
+    }
+}

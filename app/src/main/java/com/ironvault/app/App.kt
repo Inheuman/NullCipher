@@ -1,0 +1,785 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
+package com.ironvault.app
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import java.util.UUID
+import kotlin.math.roundToInt
+
+@Composable
+fun App(c: VaultController) {
+    val route = c.route
+    BackHandler(
+        enabled = route is Route.Detail || route is Route.Edit || route == Route.Settings ||
+            (route is Route.Kit && !route.firstTime)
+    ) {
+        c.back()
+    }
+    when (route) {
+        Route.Setup -> SetupScreen(c)
+        Route.Locked -> LockedScreen(c)
+        Route.Home -> HomeScreen(c)
+        is Route.Detail -> DetailScreen(c, route.id)
+        is Route.Edit -> EditScreen(c, route.id)
+        Route.Settings -> SettingsScreen(c)
+        is Route.Kit -> KitScreen(c, route.firstTime)
+    }
+    c.notice?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { c.notice = null },
+            title = { Text("Please read") },
+            text = { Text(msg) },
+            confirmButton = { TextButton(onClick = { c.notice = null }) { Text("OK") } }
+        )
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+@Composable
+fun rememberNow(): Long {
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000 - (now % 1000))
+        }
+    }
+    return now
+}
+
+fun formatCode(code: String): String =
+    if (code.length >= 6) code.chunked(code.length / 2).joinToString(" ") else code
+
+@Composable
+fun SecretField(
+    value: String,
+    onChange: (String) -> Unit,
+    label: String,
+    imeAction: ImeAction = ImeAction.Next,
+    onDone: () -> Unit = {},
+) {
+    var show by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+        visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = imeAction),
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
+        trailingIcon = {
+            TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") }
+        },
+    )
+}
+
+@Composable
+fun PlainField(
+    label: String,
+    value: String,
+    onChange: (String) -> Unit,
+    singleLine: Boolean = true,
+    keyboardType: KeyboardType = KeyboardType.Text,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 3,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+fun FieldRow(label: String, value: String, trailing: @Composable RowScope.() -> Unit = {}) {
+    Card(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(value, style = MaterialTheme.typography.bodyLarge)
+            }
+            trailing()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- setup / lock
+
+@Composable
+fun SetupScreen(c: VaultController) {
+    var pw by remember { mutableStateOf("") }
+    var pw2 by remember { mutableStateOf("") }
+    Scaffold { pad ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .imePadding()
+                .padding(24.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("Create your vault", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                "Your master password encrypts everything on this device. It is never stored or sent " +
+                    "anywhere and it CAN'T be recovered - if you forget it, the vault is gone. " +
+                    "Use a long passphrase (4+ random words)."
+            )
+            SecretField(pw, { pw = it }, "Master password")
+            SecretField(pw2, { pw2 = it }, "Confirm master password", ImeAction.Done) { c.createVault(pw, pw2) }
+            Text("${pw.length} characters (12 or more required)", style = MaterialTheme.typography.bodySmall)
+            c.errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Button(
+                onClick = { c.createVault(pw, pw2) },
+                enabled = !c.busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (c.busy) "Creating..." else "Create vault") }
+            TextButton(onClick = { c.importHook() }, modifier = Modifier.fillMaxWidth()) {
+                Text("Restore from encrypted backup")
+            }
+        }
+    }
+}
+
+@Composable
+fun LockedScreen(c: VaultController) {
+    var pw by remember { mutableStateOf("") }
+    var sk by remember { mutableStateOf("") }
+    val bioReady = c.bioAllowed()
+    LaunchedEffect(Unit) { if (c.bioAllowed()) c.unlockWithBio() }
+    Scaffold { pad ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .imePadding()
+                .padding(24.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.padding(8.dp))
+            Text("IronVault", style = MaterialTheme.typography.headlineMedium)
+            SecretField(
+                pw, { pw = it }, "Master password",
+                if (c.needsTypedSecretKey) ImeAction.Next else ImeAction.Done
+            ) { c.unlock(pw, sk) }
+            if (c.needsTypedSecretKey) {
+                Text(
+                    "This phone doesn't have your Secret Key yet. Type it from your emergency kit (one time only).",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                SecretField(sk, { sk = it }, "Secret Key", ImeAction.Done) { c.unlock(pw, sk) }
+            }
+            if (c.bioOn && !bioReady) {
+                Text(
+                    "Please type your master password now - it's been a while, or your phone restarted.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            c.errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Button(
+                onClick = { c.unlock(pw, sk) },
+                enabled = !c.busy && pw.isNotEmpty() && (!c.needsTypedSecretKey || sk.isNotEmpty()),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(if (c.busy) "Unlocking..." else "Unlock") }
+            if (bioReady) {
+                OutlinedButton(onClick = { c.unlockWithBio() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Use biometrics")
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- home
+
+@Composable
+fun HomeScreen(c: VaultController) {
+    var query by remember { mutableStateOf("") }
+    val now = rememberNow()
+    val shown = c.entries
+        .filter {
+            query.isBlank() ||
+                it.title.contains(query, true) ||
+                it.username.contains(query, true) ||
+                it.url.contains(query, true)
+        }
+        .sortedBy { it.title.lowercase() }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("IronVault") },
+                actions = {
+                    IconButton(onClick = { c.lock() }) { Icon(Icons.Default.Lock, "Lock now") }
+                    IconButton(onClick = { c.route = Route.Settings }) { Icon(Icons.Default.Settings, "Settings") }
+                }
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { c.route = Route.Edit(null) }) {
+                Icon(Icons.Default.Add, "Add item")
+            }
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad)) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+            if (shown.isEmpty()) {
+                Text(
+                    if (c.entries.isEmpty()) "Nothing here yet. Tap + to add a login or an authenticator code."
+                    else "No matches.",
+                    modifier = Modifier.padding(24.dp)
+                )
+            }
+            LazyColumn(
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(shown, key = { it.id }) { e -> EntryRow(c, e, now) }
+            }
+        }
+    }
+}
+
+@Composable
+fun EntryRow(c: VaultController, e: Entry, now: Long) {
+    Card(onClick = { c.route = Route.Detail(e.id) }, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(e.title.ifBlank { "(untitled)" }, style = MaterialTheme.typography.titleMedium)
+                if (e.username.isNotBlank()) {
+                    Text(e.username, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (e.totpSecret.isNotBlank()) {
+                val code = Totp.codeFor(e, now)
+                val period = e.totpPeriod.coerceIn(1, 3600)
+                val remaining = period - ((now / 1000) % period).toInt()
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    modifier = Modifier.clickable(enabled = code != null) { code?.let { c.copy("Code", it) } }
+                ) {
+                    Text(
+                        code?.let { formatCode(it) } ?: "Invalid key",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (remaining <= 5) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                    Text("${remaining}s - tap to copy", style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- detail
+
+@Composable
+fun DetailScreen(c: VaultController, id: String) {
+    var showPw by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    val now = rememberNow()
+    val e = c.find(id)
+    if (e == null) {
+        LaunchedEffect(Unit) { c.route = Route.Home }
+        return
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(e.title.ifBlank { "Item" }) },
+                navigationIcon = {
+                    IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                },
+                actions = {
+                    IconButton(onClick = { c.route = Route.Edit(e.id) }) { Icon(Icons.Default.Edit, "Edit") }
+                    IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Default.Delete, "Delete") }
+                }
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier
+                .padding(pad)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (e.totpSecret.isNotBlank()) {
+                val code = Totp.codeFor(e, now)
+                val period = e.totpPeriod.coerceIn(1, 3600)
+                val remaining = period - ((now / 1000) % period).toInt()
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("One-time code", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            code?.let { formatCode(it) } ?: "Invalid secret key",
+                            style = MaterialTheme.typography.headlineLarge,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        LinearProgressIndicator(
+                            progress = { remaining / period.toFloat() },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("${remaining}s left")
+                            Spacer(Modifier.weight(1f))
+                            TextButton(
+                                onClick = { code?.let { c.copy("Code", it) } },
+                                enabled = code != null
+                            ) { Text("Copy") }
+                        }
+                    }
+                }
+            }
+            if (e.username.isNotBlank()) {
+                FieldRow("Username", e.username) {
+                    TextButton(onClick = { c.copy("Username", e.username) }) { Text("Copy") }
+                }
+            }
+            if (e.password.isNotBlank()) {
+                FieldRow("Password", if (showPw) e.password else "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022") {
+                    TextButton(onClick = { showPw = !showPw }) { Text(if (showPw) "Hide" else "Show") }
+                    TextButton(onClick = { c.copy("Password", e.password) }) { Text("Copy") }
+                }
+            }
+            if (e.url.isNotBlank()) FieldRow("Website", e.url)
+            if (e.notes.isNotBlank()) FieldRow("Notes", e.notes)
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete this item?") },
+            text = { Text("This can't be undone.") },
+            confirmButton = { TextButton(onClick = { c.deleteEntry(e.id) }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+// ---------------------------------------------------------------- edit
+
+@Composable
+fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = checked, onCheckedChange = onChange)
+        Text(label)
+    }
+}
+
+@Composable
+fun EditScreen(c: VaultController, id: String?) {
+    val existing = remember(id) { id?.let { c.find(it) } }
+    var title by remember { mutableStateOf(existing?.title ?: "") }
+    var username by remember { mutableStateOf(existing?.username ?: "") }
+    var password by remember { mutableStateOf(existing?.password ?: "") }
+    var url by remember { mutableStateOf(existing?.url ?: "") }
+    var notes by remember { mutableStateOf(existing?.notes ?: "") }
+    var totp by remember { mutableStateOf(existing?.totpSecret ?: "") }
+    var err by remember { mutableStateOf<String?>(null) }
+
+    var showGen by remember { mutableStateOf(false) }
+    var genLen by remember { mutableIntStateOf(20) }
+    var genLower by remember { mutableStateOf(true) }
+    var genUpper by remember { mutableStateOf(true) }
+    var genNums by remember { mutableStateOf(true) }
+    var genSyms by remember { mutableStateOf(true) }
+
+    fun save() {
+        var secret = totp.trim()
+        var digits = existing?.totpDigits ?: 6
+        var period = existing?.totpPeriod ?: 30
+        var algo = existing?.totpAlgo ?: "SHA1"
+        var t = title.trim()
+        var u = username.trim()
+
+        if (secret.startsWith("otpauth://", ignoreCase = true)) {
+            val parsed = Totp.parseUri(secret)
+            if (parsed == null) {
+                err = "That authenticator link isn't valid."
+                return
+            }
+            secret = parsed.secret
+            digits = parsed.digits
+            period = parsed.period
+            algo = parsed.algo
+            if (t.isBlank()) t = parsed.title
+            if (u.isBlank()) u = parsed.account
+        }
+        secret = secret.replace(" ", "").replace("-", "").uppercase()
+        if (secret.isNotEmpty() && Totp.decodeBase32(secret) == null) {
+            err = "The authenticator key may only contain letters A-Z and digits 2-7."
+            return
+        }
+        if (t.isBlank()) {
+            err = "Please give it a title."
+            return
+        }
+        c.saveEntry(
+            Entry(
+                id = existing?.id ?: UUID.randomUUID().toString(),
+                title = t,
+                username = u,
+                password = password,
+                url = url.trim(),
+                notes = notes,
+                totpSecret = secret,
+                totpDigits = digits,
+                totpPeriod = period,
+                totpAlgo = algo,
+            )
+        )
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (existing == null) "New item" else "Edit item") },
+                navigationIcon = {
+                    IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                }
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(pad)
+                .imePadding()
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            PlainField("Title", title, { title = it })
+            PlainField("Username / email", username, { username = it })
+            SecretField(password, { password = it }, "Password")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = {
+                    password = PasswordGenerator.generate(genLen, genLower, genUpper, genNums, genSyms)
+                }) { Text("Generate") }
+                TextButton(onClick = { showGen = !showGen }) { Text(if (showGen) "Hide options" else "Options") }
+            }
+            if (showGen) {
+                Text("Length: $genLen")
+                Slider(
+                    value = genLen.toFloat(),
+                    onValueChange = { genLen = it.roundToInt() },
+                    valueRange = 8f..64f
+                )
+                CheckRow("Lowercase (a-z)", genLower) { genLower = it }
+                CheckRow("Uppercase (A-Z)", genUpper) { genUpper = it }
+                CheckRow("Numbers (0-9)", genNums) { genNums = it }
+                CheckRow("Symbols (!@#...)", genSyms) { genSyms = it }
+            }
+            PlainField("Website", url, { url = it }, keyboardType = KeyboardType.Uri)
+            SecretField(totp, { totp = it }, "Authenticator key or otpauth:// link (optional)")
+            PlainField("Notes", notes, { notes = it }, singleLine = false)
+            err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Save") }
+            TextButton(onClick = { c.back() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- settings
+
+@Composable
+fun SettingsScreen(c: VaultController) {
+    var showChange by remember { mutableStateOf(false) }
+    var showErase by remember { mutableStateOf(false) }
+    var p1 by remember { mutableStateOf("") }
+    var p2 by remember { mutableStateOf("") }
+    var perr by remember { mutableStateOf<String?>(null) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                }
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier
+                .padding(pad)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Biometric unlock", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Fingerprint or face unlock (strong biometrics only). Your master password always works as a fallback.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Switch(
+                        checked = c.bioOn,
+                        onCheckedChange = { if (it) c.enableBio() else c.disableBio() },
+                        enabled = c.bioAvailable() || c.bioOn
+                    )
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Ask for master password every", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Biometrics only work if you typed your master password within this many days - and never after a phone restart.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1, 3, 7, 30).forEach { d ->
+                            if (c.pwDays == d) {
+                                Button(
+                                    onClick = { c.setPwDays(d) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp)
+                                ) { Text("${d}d") }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { c.setPwDays(d) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp)
+                                ) { Text("${d}d") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Secret Key", style = MaterialTheme.typography.titleMedium)
+                    if (c.skEnabled) {
+                        Text(
+                            "A random key mixed into your encryption. Even a stolen vault file plus a guessed master password can't be opened without it.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        OutlinedButton(
+                            onClick = { c.route = Route.Kit(false) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("View Secret Key / emergency kit") }
+                    } else {
+                        Text(
+                            "Not enabled - your vault was created before Secret Keys existed. Tap below, choose your master password (you can type the same one) and it will be switched on.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Button(
+                            onClick = { p1 = ""; p2 = ""; perr = null; showChange = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Enable Secret Key") }
+                    }
+                }
+            }
+
+            Button(
+                onClick = { p1 = ""; p2 = ""; perr = null; showChange = true },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Change master password") }
+            OutlinedButton(onClick = { c.startExport() }, modifier = Modifier.fillMaxWidth()) {
+                Text("Export encrypted backup")
+            }
+            OutlinedButton(
+                onClick = { showErase = true },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Erase everything") }
+            Text(
+                "How it's protected: AES-256-GCM encryption, key derived from your master password and Secret Key with " +
+                    "Argon2id (64 MiB, 3 passes). This app has no internet permission, blocks screenshots, " +
+                    "locks the moment you leave it, and clears copied passwords after 30 seconds. " +
+                    "Backups need your master password AND Secret Key - keep both safe, in different places.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+
+    if (showChange) {
+        AlertDialog(
+            onDismissRequest = { showChange = false },
+            title = { Text(if (c.skEnabled) "Change master password" else "Enable Secret Key") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "This also replaces your vault's encryption key with a brand-new one.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    SecretField(p1, { p1 = it }, "New master password")
+                    SecretField(p2, { p2 = it }, "Confirm new password", ImeAction.Done)
+                    perr?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !c.busy,
+                    onClick = {
+                        val problem = passwordProblem(p1, p2)
+                        if (problem != null) perr = problem
+                        else c.changePassword(p1) { showChange = false; p1 = ""; p2 = "" }
+                    }
+                ) { Text(if (c.busy) "Working..." else if (c.skEnabled) "Change" else "Enable") }
+            },
+            dismissButton = { TextButton(onClick = { showChange = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showErase) {
+        AlertDialog(
+            onDismissRequest = { showErase = false },
+            title = { Text("Erase everything?") },
+            text = { Text("This permanently deletes your vault and Secret Key from this device. Make sure you have an exported backup AND your Secret Key written down first.") },
+            confirmButton = {
+                TextButton(onClick = { showErase = false; c.eraseAll() }) { Text("Erase") }
+            },
+            dismissButton = { TextButton(onClick = { showErase = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Secret Key / emergency kit
+
+@Composable
+fun KitScreen(c: VaultController, firstTime: Boolean) {
+    var saved by remember { mutableStateOf(false) }
+    val key = c.secretKeyText()
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Your Secret Key") },
+                navigationIcon = {
+                    if (!firstTime) {
+                        IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    }
+                }
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier
+                .padding(pad)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "This random Secret Key is mixed into your encryption. Even if someone steals your vault file " +
+                    "AND guesses your master password, they still can't open it without this key."
+            )
+            Text(
+                "This phone remembers it, so you won't type it day to day. You WILL need it (plus your master " +
+                    "password) to open a backup on a new phone.",
+                style = MaterialTheme.typography.bodyMedium
+            )
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("Secret Key", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        key ?: "Not available right now. Lock the vault, unlock with your master password, then open this screen again.",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { c.copySecretKey() }, enabled = key != null) { Text("Copy (30s)") }
+                OutlinedButton(onClick = { c.startKitExport() }, enabled = key != null) { Text("Save as file") }
+            }
+            Text(
+                "Best: write it on paper or store it in a DIFFERENT password manager, and keep it separate from your backups. " +
+                    "If you lose this phone and this key, your backups can never be opened - nobody can recover it. " +
+                    "If you save the file, move it off this phone and delete it.",
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (firstTime) {
+                CheckRow("I've saved my Secret Key somewhere safe", saved) { saved = it }
+                Button(
+                    onClick = { c.route = Route.Home },
+                    enabled = saved,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Continue") }
+            }
+        }
+    }
+}
