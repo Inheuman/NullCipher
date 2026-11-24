@@ -101,12 +101,12 @@ class VaultController(private val activity: FragmentActivity) {
         return age >= 0 && age <= pwDays * 86_400_000L
     }
 
-    fun setPrivateKeyboard(on: Boolean) {
+    fun updatePrivateKeyboard(on: Boolean) {
         privateKeyboard = on
         prefs.edit().putBoolean("private_kb", on).apply()
     }
 
-    fun setPwDays(d: Int) {
+    fun updatePwDays(d: Int) {
         pwDays = d
         prefs.edit().putInt("pw_days", d).apply()
     }

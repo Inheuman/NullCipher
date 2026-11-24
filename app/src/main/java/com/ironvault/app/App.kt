@@ -766,12 +766,12 @@ fun SettingsScreen(c: VaultController) {
                         listOf(1, 3, 7, 30).forEach { d ->
                             if (c.pwDays == d) {
                                 Button(
-                                    onClick = { c.setPwDays(d) },
+                                    onClick = { c.updatePwDays(d) },
                                     contentPadding = PaddingValues(horizontal = 12.dp)
                                 ) { Text("${d}d") }
                             } else {
                                 OutlinedButton(
-                                    onClick = { c.setPwDays(d) },
+                                    onClick = { c.updatePwDays(d) },
                                     contentPadding = PaddingValues(horizontal = 12.dp)
                                 ) { Text("${d}d") }
                             }
@@ -849,7 +849,7 @@ fun SettingsScreen(c: VaultController) {
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
-                        Switch(checked = c.privateKeyboard, onCheckedChange = { c.setPrivateKeyboard(it) })
+                        Switch(checked = c.privateKeyboard, onCheckedChange = { c.updatePrivateKeyboard(it) })
                     }
                     Text(
                         "Always on:\n" +
