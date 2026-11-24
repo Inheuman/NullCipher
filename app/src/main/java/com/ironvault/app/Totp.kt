@@ -1,7 +1,7 @@
 package com.ironvault.app
 
-import android.net.Uri
 import java.io.ByteArrayOutputStream
+import java.net.URLDecoder
 import java.nio.ByteBuffer
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -90,29 +90,50 @@ object Totp {
 
     /** Parses otpauth://totp/Issuer:account?secret=...&issuer=... */
     fun parseUri(raw: String): ParsedOtp? {
-        val uri = try {
-            Uri.parse(raw.trim())
-        } catch (e: Exception) {
+        val s = raw.trim()
+        val prefix = "otpauth://totp/"
+        if (!s.startsWith(prefix, ignoreCase = true)) return null
+        var rest = s.substring(prefix.length)
+        val hash = rest.indexOf('#')
+        if (hash >= 0) rest = rest.substring(0, hash)
+        val q = rest.indexOf('?')
+        val labelRaw = if (q >= 0) rest.substring(0, q) else rest
+        val query = if (q >= 0) rest.substring(q + 1) else ""
+
+        val params = HashMap<String, String>()
+        try {
+            for (pair in query.split('&')) {
+                if (pair.isEmpty()) continue
+                val eq = pair.indexOf('=')
+                val key = URLDecoder.decode(if (eq >= 0) pair.substring(0, eq) else pair, "UTF-8").lowercase()
+                val value = if (eq >= 0) URLDecoder.decode(pair.substring(eq + 1), "UTF-8") else ""
+                params[key] = value
+            }
+        } catch (e: IllegalArgumentException) {
             return null
         }
-        if (!uri.scheme.equals("otpauth", true) || !uri.host.equals("totp", true)) return null
-        val secret = uri.getQueryParameter("secret")?.replace(" ", "")?.uppercase() ?: return null
-        if (decodeBase32(secret) == null) return null
+        val label = try {
+            URLDecoder.decode(labelRaw.replace("+", "%2B"), "UTF-8")
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
 
-        val label = (uri.path ?: "").trimStart('/')
+        val secret = params["secret"]?.replace(" ", "")?.uppercase() ?: return null
+        if (secret.isEmpty() || decodeBase32(secret) == null) return null
+
         val parts = label.split(":", limit = 2)
         val labelIssuer = if (parts.size == 2) parts[0].trim() else ""
         val account = (if (parts.size == 2) parts[1] else parts[0]).trim()
-        val issuerParam = uri.getQueryParameter("issuer")
+        val issuerParam = params["issuer"]
         val title = issuerParam?.takeIf { it.isNotBlank() } ?: labelIssuer.ifBlank { account }
 
-        val algo = when (uri.getQueryParameter("algorithm")?.uppercase()) {
+        val algo = when (params["algorithm"]?.uppercase()) {
             "SHA256" -> "SHA256"
             "SHA512" -> "SHA512"
             else -> "SHA1"
         }
-        val digits = uri.getQueryParameter("digits")?.toIntOrNull()?.takeIf { it in 6..8 } ?: 6
-        val period = uri.getQueryParameter("period")?.toIntOrNull()?.takeIf { it in 15..120 } ?: 30
+        val digits = params["digits"]?.toIntOrNull()?.takeIf { it in 6..8 } ?: 6
+        val period = params["period"]?.toIntOrNull()?.takeIf { it in 15..120 } ?: 30
         return ParsedOtp(title, account, secret, digits, period, algo)
     }
 }

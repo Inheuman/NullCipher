@@ -21,6 +21,11 @@ object VaultCrypto {
     const val ARGON_ITER = 3
     const val ARGON_PAR = 1
 
+    // "Maximum" mode: 128 MiB memory, 4 passes, 1 lane
+    const val MAX_MEM_KIB = 131072
+    const val MAX_ITER = 4
+    const val MAX_PAR = 1
+
     fun randomBytes(n: Int): ByteArray = ByteArray(n).also { rng.nextBytes(it) }
 
     fun deriveKey(password: CharArray, salt: ByteArray, memKib: Int, iter: Int, par: Int): ByteArray {

@@ -3,6 +3,17 @@
 package com.ironvault.app
 
 import androidx.activity.compose.BackHandler
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -47,6 +58,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -66,6 +79,9 @@ import kotlinx.coroutines.delay
 import java.util.UUID
 import kotlin.math.roundToInt
 
+/** True = every text field tells the keyboard it is sensitive (no learning / suggestions / sync). */
+val LocalPrivateKeyboard = compositionLocalOf { true }
+
 @Composable
 fun App(c: VaultController) {
     val route = c.route
@@ -75,14 +91,16 @@ fun App(c: VaultController) {
     ) {
         c.back()
     }
-    when (route) {
-        Route.Setup -> SetupScreen(c)
-        Route.Locked -> LockedScreen(c)
-        Route.Home -> HomeScreen(c)
-        is Route.Detail -> DetailScreen(c, route.id)
-        is Route.Edit -> EditScreen(c, route.id)
-        Route.Settings -> SettingsScreen(c)
-        is Route.Kit -> KitScreen(c, route.firstTime)
+    CompositionLocalProvider(LocalPrivateKeyboard provides c.privateKeyboard) {
+        when (route) {
+            Route.Setup -> SetupScreen(c)
+            Route.Locked -> LockedScreen(c)
+            Route.Home -> HomeScreen(c)
+            is Route.Detail -> DetailScreen(c, route.id)
+            is Route.Edit -> EditScreen(c, route.id)
+            Route.Settings -> SettingsScreen(c)
+            is Route.Kit -> KitScreen(c, route.firstTime)
+        }
     }
     c.notice?.let { msg ->
         AlertDialog(
@@ -143,13 +161,15 @@ fun PlainField(
     singleLine: Boolean = true,
     keyboardType: KeyboardType = KeyboardType.Text,
 ) {
+    // "Private keyboard mode": a password-type field makes keyboards skip learning, suggestions and sync
+    val private = LocalPrivateKeyboard.current
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = singleLine,
         minLines = if (singleLine) 1 else 3,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        keyboardOptions = KeyboardOptions(keyboardType = if (private) KeyboardType.Password else keyboardType),
         modifier = Modifier.fillMaxWidth(),
     )
 }
@@ -176,6 +196,7 @@ fun FieldRow(label: String, value: String, trailing: @Composable RowScope.() -> 
 fun SetupScreen(c: VaultController) {
     var pw by remember { mutableStateOf("") }
     var pw2 by remember { mutableStateOf("") }
+    var maximum by remember { mutableStateOf(false) }
     Scaffold { pad ->
         Column(
             Modifier
@@ -193,11 +214,26 @@ fun SetupScreen(c: VaultController) {
                     "Use a long passphrase (4+ random words)."
             )
             SecretField(pw, { pw = it }, "Master password")
-            SecretField(pw2, { pw2 = it }, "Confirm master password", ImeAction.Done) { c.createVault(pw, pw2) }
+            SecretField(pw2, { pw2 = it }, "Confirm master password", ImeAction.Done) { c.createVault(pw, pw2, maximum) }
             Text("${pw.length} characters (12 or more required)", style = MaterialTheme.typography.bodySmall)
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Maximum Argon2 protection", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Makes every guess against your vault file far more expensive (128 MiB of memory and " +
+                                "4 passes instead of 64 MiB and 3). Cost: unlocking takes longer - several seconds on " +
+                                "slower phones - and very old, low-memory phones may not manage it. " +
+                                "You can change this later in Settings.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Switch(checked = maximum, onCheckedChange = { maximum = it })
+                }
+            }
             c.errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
-                onClick = { c.createVault(pw, pw2) },
+                onClick = { c.createVault(pw, pw2, maximum) },
                 enabled = !c.busy,
                 modifier = Modifier.fillMaxWidth()
             ) { Text(if (c.busy) "Creating..." else "Create vault") }
@@ -296,6 +332,9 @@ fun HomeScreen(c: VaultController) {
                 onValueChange = { query = it },
                 placeholder = { Text("Search") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = if (LocalPrivateKeyboard.current) KeyboardType.Password else KeyboardType.Text
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -354,6 +393,12 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
 fun DetailScreen(c: VaultController, id: String) {
     var showPw by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    LaunchedEffect(showPw) {
+        if (showPw) {
+            delay(15_000)
+            showPw = false
+        }
+    }
     val now = rememberNow()
     val e = c.find(id)
     if (e == null) {
@@ -448,6 +493,8 @@ fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
 
 @Composable
 fun EditScreen(c: VaultController, id: String?) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val existing = remember(id) { id?.let { c.find(it) } }
     var title by remember { mutableStateOf(existing?.title ?: "") }
     var username by remember { mutableStateOf(existing?.username ?: "") }
@@ -456,6 +503,8 @@ fun EditScreen(c: VaultController, id: String?) {
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
     var totp by remember { mutableStateOf(existing?.totpSecret ?: "") }
     var err by remember { mutableStateOf<String?>(null) }
+    var scanInfo by remember { mutableStateOf<String?>(null) }
+    var scanning by remember { mutableStateOf(false) }
 
     var showGen by remember { mutableStateOf(false) }
     var genLen by remember { mutableIntStateOf(20) }
@@ -463,6 +512,30 @@ fun EditScreen(c: VaultController, id: String?) {
     var genUpper by remember { mutableStateOf(true) }
     var genNums by remember { mutableStateOf(true) }
     var genSyms by remember { mutableStateOf(true) }
+
+    BackHandler(enabled = scanning) { scanning = false }
+
+    fun applyQr(text: String) {
+        val raw = text.trim()
+        val parsed = Totp.parseUri(raw)
+        scanInfo = null
+        when {
+            parsed != null -> {
+                totp = raw
+                if (title.isBlank()) title = parsed.title
+                if (username.isBlank()) username = parsed.account
+                err = null
+                scanInfo = "Authenticator code added from the QR code. Tap Save to keep it."
+            }
+            raw.startsWith("otpauth-migration://", ignoreCase = true) ->
+                err = "That's a Google Authenticator export QR code, which isn't supported yet. " +
+                    "Add each account using the site's own setup QR code instead."
+            raw.startsWith("otpauth://hotp", ignoreCase = true) ->
+                err = "Counter-based (HOTP) codes aren't supported - only the usual time-based ones."
+            else ->
+                err = "That QR code isn't an authenticator setup code."
+        }
+    }
 
     fun save() {
         var secret = totp.trim()
@@ -510,52 +583,123 @@ fun EditScreen(c: VaultController, id: String?) {
         )
     }
 
+    val camPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        c.suppressLock = false
+        if (granted) {
+            scanning = true
+        } else {
+            err = "Camera permission was denied. You can still use \"From gallery\" or paste the key."
+        }
+    }
+
+    val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        c.suppressLock = false
+        if (uri != null) {
+            scope.launch {
+                val text = withContext(Dispatchers.Default) {
+                    try {
+                        QrDecoder.fromUri(ctx, uri)
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
+                if (text == null) {
+                    scanInfo = null
+                    err = "No QR code found in that image. Try a sharper, closer picture."
+                } else {
+                    applyQr(text)
+                    scanInfo = scanInfo?.let { it + " Tip: delete that screenshot - it contains your 2FA key." }
+                }
+            }
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(if (existing == null) "New item" else "Edit item") },
                 navigationIcon = {
-                    IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    IconButton(onClick = { if (scanning) scanning = false else c.back() }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                    }
                 }
             )
         }
     ) { pad ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(pad)
-                .imePadding()
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            PlainField("Title", title, { title = it })
-            PlainField("Username / email", username, { username = it })
-            SecretField(password, { password = it }, "Password")
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = {
-                    password = PasswordGenerator.generate(genLen, genLower, genUpper, genNums, genSyms)
-                }) { Text("Generate") }
-                TextButton(onClick = { showGen = !showGen }) { Text(if (showGen) "Hide options" else "Options") }
-            }
-            if (showGen) {
-                Text("Length: $genLen")
-                Slider(
-                    value = genLen.toFloat(),
-                    onValueChange = { genLen = it.roundToInt() },
-                    valueRange = 8f..64f
+        if (scanning) {
+            Column(Modifier.fillMaxSize().padding(pad)) {
+                Text(
+                    "Point the camera at the QR code on the site's two-factor setup page.",
+                    modifier = Modifier.padding(16.dp)
                 )
-                CheckRow("Lowercase (a-z)", genLower) { genLower = it }
-                CheckRow("Uppercase (A-Z)", genUpper) { genUpper = it }
-                CheckRow("Numbers (0-9)", genNums) { genNums = it }
-                CheckRow("Symbols (!@#...)", genSyms) { genSyms = it }
+                QrCameraView(Modifier.weight(1f).fillMaxWidth()) { text ->
+                    scanning = false
+                    applyQr(text)
+                }
+                TextButton(
+                    onClick = { scanning = false },
+                    modifier = Modifier.fillMaxWidth().padding(8.dp)
+                ) { Text("Cancel") }
             }
-            PlainField("Website", url, { url = it }, keyboardType = KeyboardType.Uri)
-            SecretField(totp, { totp = it }, "Authenticator key or otpauth:// link (optional)")
-            PlainField("Notes", notes, { notes = it }, singleLine = false)
-            err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Save") }
-            TextButton(onClick = { c.back() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+        } else {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(pad)
+                    .imePadding()
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                PlainField("Title", title, { title = it })
+                PlainField("Username / email", username, { username = it })
+                SecretField(password, { password = it }, "Password")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = {
+                        password = PasswordGenerator.generate(genLen, genLower, genUpper, genNums, genSyms)
+                    }) { Text("Generate") }
+                    TextButton(onClick = { showGen = !showGen }) { Text(if (showGen) "Hide options" else "Options") }
+                }
+                if (showGen) {
+                    Text("Length: $genLen")
+                    Slider(
+                        value = genLen.toFloat(),
+                        onValueChange = { genLen = it.roundToInt() },
+                        valueRange = 8f..64f
+                    )
+                    CheckRow("Lowercase (a-z)", genLower) { genLower = it }
+                    CheckRow("Uppercase (A-Z)", genUpper) { genUpper = it }
+                    CheckRow("Numbers (0-9)", genNums) { genNums = it }
+                    CheckRow("Symbols (!@#...)", genSyms) { genSyms = it }
+                }
+                PlainField("Website", url, { url = it }, keyboardType = KeyboardType.Uri)
+                SecretField(totp, { totp = it }, "Authenticator key or otpauth:// link (optional)")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = {
+                        err = null
+                        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            scanning = true
+                        } else {
+                            c.suppressLock = true
+                            camPermission.launch(Manifest.permission.CAMERA)
+                        }
+                    }) { Text("Scan QR") }
+                    OutlinedButton(onClick = {
+                        err = null
+                        c.suppressLock = true
+                        pickLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    }) { Text("From gallery") }
+                }
+                scanInfo?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+                PlainField("Notes", notes, { notes = it }, singleLine = false)
+                err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Save") }
+                TextButton(onClick = { c.back() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+            }
         }
     }
 }
@@ -569,6 +713,11 @@ fun SettingsScreen(c: VaultController) {
     var p1 by remember { mutableStateOf("") }
     var p2 by remember { mutableStateOf("") }
     var perr by remember { mutableStateOf<String?>(null) }
+
+    var showStrength by remember { mutableStateOf(false) }
+    var wantMax by remember { mutableStateOf(false) }
+    var spw by remember { mutableStateOf("") }
+    var serr by remember { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -592,7 +741,9 @@ fun SettingsScreen(c: VaultController) {
                     Column(Modifier.weight(1f)) {
                         Text("Biometric unlock", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Fingerprint or face unlock (strong biometrics only). Your master password always works as a fallback.",
+                            "Fingerprint or face unlock (strong biometrics only). It never skips the encryption: " +
+                                "your fingerprint releases a hardware-protected key that opens the vault key, " +
+                                "and everything stays AES-256-GCM encrypted. Your master password always works as a fallback.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -631,6 +782,38 @@ fun SettingsScreen(c: VaultController) {
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Maximum Argon2 protection", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                if (c.maxArgon) "ON - 128 MiB memory, 4 passes"
+                                else "OFF - standard: 64 MiB memory, 3 passes",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                        Switch(
+                            checked = c.maxArgon,
+                            onCheckedChange = {
+                                spw = ""
+                                serr = null
+                                wantMax = it
+                                showStrength = true
+                            }
+                        )
+                    }
+                    Text(
+                        "Argon2 is what slows down someone who stole your vault file and tries millions of master " +
+                            "passwords. Maximum mode doubles the memory and adds a pass, so every guess costs them much more. " +
+                            "Cost to you: unlocking takes longer (several seconds on slower phones), and very old or low-memory " +
+                            "phones may fail to open the vault. Applying it needs your master password. " +
+                            "Backups made earlier keep their old settings.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Secret Key", style = MaterialTheme.typography.titleMedium)
                     if (c.skEnabled) {
                         Text(
@@ -654,6 +837,34 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Private keyboard mode", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Tells your keyboard that every field here is sensitive, like a password box, so it " +
+                                    "won't learn, suggest or sync what you type. Turn it off if your keyboard struggles " +
+                                    "with multi-line notes or non-English text.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(checked = c.privateKeyboard, onCheckedChange = { c.setPrivateKeyboard(it) })
+                    }
+                    Text(
+                        "Always on:\n" +
+                            "\u2022 Screenshots, screen recording and the recent-apps preview are blocked\n" +
+                            "\u2022 Other apps and autofill services can't read or save this app's fields\n" +
+                            "\u2022 Taps are ignored while another app draws over this one, and overlays are hidden (Android 12+)\n" +
+                            "\u2022 Only genuine accessibility tools can read the screen (Android 14+)\n" +
+                            "\u2022 Revealed passwords hide again after 15 seconds\n" +
+                            "\u2022 Copied items are marked sensitive and cleared after 30 seconds\n\n" +
+                            "A keyboard app sees everything you type, so only use one you trust.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+
             Button(
                 onClick = { p1 = ""; p2 = ""; perr = null; showChange = true },
                 modifier = Modifier.fillMaxWidth()
@@ -668,12 +879,47 @@ fun SettingsScreen(c: VaultController) {
             ) { Text("Erase everything") }
             Text(
                 "How it's protected: AES-256-GCM encryption, key derived from your master password and Secret Key with " +
-                    "Argon2id (64 MiB, 3 passes). This app has no internet permission, blocks screenshots, " +
-                    "locks the moment you leave it, and clears copied passwords after 30 seconds. " +
+                    "Argon2id (" + (if (c.maxArgon) "128 MiB, 4 passes" else "64 MiB, 3 passes") + "). " +
+                    "This app has no internet permission and locks the moment you leave it. " +
                     "Backups need your master password AND Secret Key - keep both safe, in different places.",
                 style = MaterialTheme.typography.bodySmall
             )
         }
+    }
+
+    if (showStrength) {
+        AlertDialog(
+            onDismissRequest = { if (!c.busy) showStrength = false },
+            title = { Text(if (wantMax) "Turn on Maximum protection" else "Go back to standard protection") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Type your master password to apply this. It can take several seconds.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    SecretField(spw, { spw = it }, "Master password", ImeAction.Done)
+                    serr?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !c.busy && spw.isNotEmpty(),
+                    onClick = {
+                        c.changeStrength(spw, wantMax) { err ->
+                            if (err == null) {
+                                showStrength = false
+                                spw = ""
+                            } else {
+                                serr = err
+                            }
+                        }
+                    }
+                ) { Text(if (c.busy) "Working..." else "Apply") }
+            },
+            dismissButton = {
+                TextButton(enabled = !c.busy, onClick = { showStrength = false }) { Text("Cancel") }
+            }
+        )
     }
 
     if (showChange) {

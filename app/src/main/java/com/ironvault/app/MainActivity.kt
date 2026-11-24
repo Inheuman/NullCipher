@@ -1,6 +1,8 @@
 package com.ironvault.app
 
+import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -59,6 +61,25 @@ class MainActivity : FragmentActivity() {
                     App(c)
                 }
             }
+        }
+
+        hardenWindow()
+    }
+
+    /** Screen-leak protection that is always on. */
+    private fun hardenWindow() {
+        val decor = window.decorView
+        // other apps / autofill services can't read or save what is in our fields
+        decor.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        // ignore taps while another app is drawing over us (tap-jacking)
+        decor.filterTouchesWhenObscured = true
+        // hide other apps' overlay windows while we are on screen (Android 12+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setHideOverlayWindows(true)
+        }
+        // only real accessibility tools (e.g. TalkBack) may read the screen (Android 14+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            decor.setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
         }
     }
 

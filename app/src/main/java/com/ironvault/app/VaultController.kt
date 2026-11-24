@@ -61,6 +61,8 @@ class VaultController(private val activity: FragmentActivity) {
     var skEnabled by mutableStateOf(store.usesSecretKey())
     var skOnDevice by mutableStateOf(DeviceSecret.load(skFile) != null)
     var pwDays by mutableIntStateOf(prefs.getInt("pw_days", 7))
+    var maxArgon by mutableStateOf(store.isMaximum())
+    var privateKeyboard by mutableStateOf(prefs.getBoolean("private_kb", true))
 
     val needsTypedSecretKey: Boolean get() = skEnabled && !skOnDevice
 
@@ -99,6 +101,11 @@ class VaultController(private val activity: FragmentActivity) {
         return age >= 0 && age <= pwDays * 86_400_000L
     }
 
+    fun setPrivateKeyboard(on: Boolean) {
+        privateKeyboard = on
+        prefs.edit().putBoolean("private_kb", on).apply()
+    }
+
     fun setPwDays(d: Int) {
         pwDays = d
         prefs.edit().putInt("pw_days", d).apply()
@@ -106,7 +113,7 @@ class VaultController(private val activity: FragmentActivity) {
 
     // ---------- create / unlock / lock ----------
 
-    fun createVault(pw: String, confirm: String) {
+    fun createVault(pw: String, confirm: String, maximum: Boolean = false) {
         passwordProblem(pw, confirm)?.let {
             errorMsg = it
             return
@@ -123,13 +130,18 @@ class VaultController(private val activity: FragmentActivity) {
             try {
                 // save the Secret Key on this phone FIRST so it can never be lost
                 DeviceSecret.save(skFile, sk)
-                withContext(Dispatchers.Default) { store.create(chars, sk) }
+                withContext(Dispatchers.Default) { store.create(chars, sk, maximum) }
                 skOnDevice = true
                 skEnabled = true
+                maxArgon = maximum
                 sessionSk = sk
                 markPasswordUnlock()
                 entries = store.entries.toList()
                 route = Route.Kit(true)
+            } catch (e: OutOfMemoryError) {
+                DeviceSecret.delete(skFile)
+                skOnDevice = false
+                errorMsg = "This phone doesn't have enough free memory for Maximum mode. Turn it off and try again."
             } catch (e: Exception) {
                 DeviceSecret.delete(skFile)
                 skOnDevice = false
@@ -173,6 +185,8 @@ class VaultController(private val activity: FragmentActivity) {
                 } else {
                     errorMsg = if (usesSk) "Wrong master password or Secret Key." else "Wrong master password."
                 }
+            } catch (e: OutOfMemoryError) {
+                errorMsg = "Not enough free memory to open this vault (it uses Maximum mode). Close other apps and try again."
             } catch (e: Exception) {
                 errorMsg = e.message ?: "Couldn't open the vault."
             } finally {
@@ -242,8 +256,10 @@ class VaultController(private val activity: FragmentActivity) {
             errorMsg = "Biometric unlock isn't available. Use your master password."
             return
         }
+        val aad = store.bioAadForUnwrap()
         showPrompt("Unlock IronVault", cipher) { c ->
             try {
+                if (aad != null) c.updateAAD(aad)
                 val d = c.doFinal(ct)
                 if (store.unlockWithDek(d)) {
                     sessionSk = DeviceSecret.load(skFile)
@@ -265,9 +281,11 @@ class VaultController(private val activity: FragmentActivity) {
         try {
             BioKeys.createKey()
             val cipher = BioKeys.encryptCipher()
+            val aad = store.bioAadForWrap()
             showPrompt("Enable biometric unlock", cipher) { c ->
                 try {
                     val d = store.dekCopy()
+                    c.updateAAD(aad)
                     val ct = c.doFinal(d)
                     d.fill(0)
                     store.setBio(ct, c.iv)
@@ -407,8 +425,42 @@ class VaultController(private val activity: FragmentActivity) {
                     "- Old backups still open with your OLD master password. Export a fresh backup now."
                 if (!wasEnabled) route = Route.Kit(true)
                 done()
+            } catch (e: OutOfMemoryError) {
+                toast("Not enough free memory for this strength. Close other apps and try again.")
             } catch (e: Exception) {
                 toast("Couldn't change the password")
+            } finally {
+                chars.fill('\u0000')
+                busy = false
+            }
+        }
+    }
+
+    /** Switches between standard and Maximum Argon2 settings. Needs the master password. done(null) = success. */
+    fun changeStrength(pw: String, maximum: Boolean, done: (String?) -> Unit) {
+        if (busy) return
+        val sk = sessionSk
+        if (store.usesSecretKey() && sk == null) {
+            done("Your Secret Key isn't loaded. Lock the vault, then unlock with your master password and Secret Key.")
+            return
+        }
+        busy = true
+        scope.launch {
+            val chars = pw.toCharArray()
+            try {
+                val ok = withContext(Dispatchers.Default) { store.changeStrength(chars, sk, maximum) }
+                if (ok) {
+                    maxArgon = maximum
+                    markPasswordUnlock()
+                    toast(if (maximum) "Maximum protection is on" else "Standard protection is on")
+                    done(null)
+                } else {
+                    done("Wrong master password.")
+                }
+            } catch (e: OutOfMemoryError) {
+                done("This phone doesn't have enough free memory for Maximum mode.")
+            } catch (e: Exception) {
+                done("Couldn't change the setting.")
             } finally {
                 chars.fill('\u0000')
                 busy = false
@@ -438,6 +490,8 @@ class VaultController(private val activity: FragmentActivity) {
         skEnabled = false
         skOnDevice = false
         pwDays = 7
+        maxArgon = false
+        privateKeyboard = true
         errorMsg = null
         route = Route.Setup
     }
@@ -465,6 +519,7 @@ class VaultController(private val activity: FragmentActivity) {
             store.importBytes(bytes)
             bioOn = false
             skEnabled = store.usesSecretKey()
+            maxArgon = store.isMaximum()
             skOnDevice = DeviceSecret.load(skFile) != null
             errorMsg = null
             route = Route.Locked
