@@ -66,7 +66,7 @@ object AutofillParser {
         ownPackage: String,
         webDomainHint: String?,
     ): Fields? {
-        val component = structure.component ?: return null
+        val component = structure.activityComponent ?: return null
         val appPackage = component.packageName ?: return null
         // never offer to fill or save OUR OWN fields (the app excludes itself from autofill anyway)
         if (appPackage == ownPackage) return null
@@ -86,13 +86,13 @@ object AutofillParser {
                 val value = node.autofillValue
 
                 val passwordHint = hints.any {
-                    it == View.AUTOFILL_HINT_PASSWORD || it == View.AUTOFILL_HINT_NEW_PASSWORD
+                    it == View.AUTOFILL_HINT_PASSWORD
                 } || hint.contains("password") || hint.contains("passwort") || idEntry.contains("password")
 
                 val userHint = !passwordHint && (
                     hints.any {
                         it == View.AUTOFILL_HINT_USERNAME || it == View.AUTOFILL_HINT_EMAIL_ADDRESS ||
-                            it == View.AUTOFILL_HINT_PHONE_NUMBER
+                            it == View.AUTOFILL_HINT_PHONE
                     } ||
                         hint.contains("user") || hint.contains("email") || hint.contains("login") ||
                         idEntry.contains("user") || idEntry.contains("email") || idEntry.contains("login")
@@ -120,7 +120,9 @@ object AutofillParser {
         }
 
         for (i in 0 until structure.windowNodeCount) {
-            structure.getWindowNode(i)?.rootViewNode?.let { consider(it) }
+            // getWindowNodeAt(int) is deprecated (API 26) but is the only indexed accessor AssistStructure has
+            @Suppress("DEPRECATION") val node = structure.getWindowNodeAt(i)
+            node?.rootViewNode?.let { consider(it) }
         }
 
         val webDomain = webDomainHint

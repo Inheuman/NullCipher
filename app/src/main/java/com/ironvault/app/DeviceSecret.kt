@@ -1,5 +1,6 @@
 package com.ironvault.app
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
@@ -98,8 +99,18 @@ object DeviceSecret {
     fun hardwareBacked(): Boolean? = try {
         val secretKey = keyStore().getKey(ALIAS, null) as? SecretKey ?: return null
         val factory = javax.crypto.SecretKeyFactory.getInstance(secretKey.algorithm, "AndroidKeyStore")
-        val info = factory.getKeySpec(secretKey, KeyInfo::class.java)
-        info.isInsideSecureHardware
+        val info = factory.getKeySpec(secretKey, KeyInfo::class.java) as KeyInfo
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // getSecurityLevel() replaces the deprecated isInsideSecureHardware() (API 31+)
+            when (info.securityLevel) {
+                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                KeyProperties.SECURITY_LEVEL_STRONGBOX -> true
+                KeyProperties.SECURITY_LEVEL_SOFTWARE -> false
+                else -> null
+            }
+        } else {
+            null
+        }
     } catch (e: Exception) {
         null
     }

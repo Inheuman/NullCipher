@@ -11,6 +11,7 @@ import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -62,7 +63,7 @@ class AutofillAuthActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         try {
-            androidx.activity.enableEdgeToEdge()
+            enableEdgeToEdge()
         } catch (e: Exception) {
             // ignore
         }
@@ -233,7 +234,7 @@ class AutofillSaveActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         try {
-            androidx.activity.enableEdgeToEdge()
+            enableEdgeToEdge()
         } catch (e: Exception) {
             // ignore
         }

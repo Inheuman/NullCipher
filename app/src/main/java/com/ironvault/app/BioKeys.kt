@@ -1,5 +1,6 @@
 package com.ironvault.app
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
@@ -51,13 +52,23 @@ object BioKeys {
 
     /**
      * True when the key really lives in secure hardware (TEE / StrongBox).
-     * Null = unknown (the key doesn't exist yet, or the device doesn't expose the flag).
+     * Null = unknown (the key doesn't exist yet, or the device doesn't expose the flag -
+     * getSecurityLevel() needs API 31+, below that we report unknown).
      */
     fun hardwareBacked(): Boolean? = try {
         val secretKey = key()
         val factory = javax.crypto.SecretKeyFactory.getInstance(secretKey.algorithm, "AndroidKeyStore")
-        val info = factory.getKeySpec(secretKey, KeyInfo::class.java)
-        info.isInsideSecureHardware
+        val info = factory.getKeySpec(secretKey, KeyInfo::class.java) as KeyInfo
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            when (info.securityLevel) {
+                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                KeyProperties.SECURITY_LEVEL_STRONGBOX -> true
+                KeyProperties.SECURITY_LEVEL_SOFTWARE -> false
+                else -> null
+            }
+        } else {
+            null
+        }
     } catch (e: Exception) {
         null
     }

@@ -477,7 +477,7 @@ fun DetailScreen(c: VaultController, id: String) {
     var showPw by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
-    val pickAttachment = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+    val pickAttachment = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         c.suppressLock = false
         if (uri != null) c.addAttachment(id, uri)
     }
@@ -603,7 +603,7 @@ fun DetailScreen(c: VaultController, id: String) {
                 OutlinedButton(
                     onClick = {
                         c.suppressLock = true
-                        pickAttachment.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.Any))
+                        pickAttachment.launch("*/*")
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Attach file (max 2 MB)") }
