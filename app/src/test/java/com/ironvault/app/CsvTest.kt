@@ -40,15 +40,20 @@ class CsvTest {
     @Test
     fun fullyEmptyRowsAreDropped() {
         assertEquals(emptyList<List<String>>(), Csv.parse("\r\n\r\n"))
-        assertEquals(listOf(listOf("a", "b")), Csv.parse("a,b\r\n\r\nc,d\r\n,,\r\n"))
+        // only the fully-empty rows ("" and ",,") are dropped; "c,d" is real data
+        assertEquals(
+            listOf(listOf("a", "b"), listOf("c", "d")),
+            Csv.parse("a,b\r\n\r\nc,d\r\n,,\r\n")
+        )
     }
 
     @Test
     fun tableSplitsHeadersAndPadsShortRows() {
         val (headers, body) = Csv.table(Csv.parse("Name,Url\r\nX,https://a.com\r\nY,Z"))!!
         assertEquals(listOf("name", "url"), headers)
-        assertEquals(listOf("x", "https://a.com"), body[0])
-        assertEquals(listOf("y", "z"), body[1])
+        // body values keep their original case (only headers are lowercased)
+        assertEquals(listOf("X", "https://a.com"), body[0])
+        assertEquals(listOf("Y", "Z"), body[1])
     }
 
     // ---- export ----

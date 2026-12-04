@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
@@ -131,11 +133,17 @@ class VaultAutofillService : AutofillService() {
         }
     }
 
-    /** Posts a "tap to save" notification; returns false when notifications are disabled. */
+    /** Posts a "tap to save" notification; returns false when notifications are unavailable. */
     private fun notifySave(saveIntent: Intent): Boolean {
         return try {
             val nm = getSystemService(NotificationManager::class.java)
             if (!nm.areNotificationsEnabled()) return false
+            // Android 13+ requires the runtime POST_NOTIFICATIONS permission to post
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
             nm.createNotificationChannel(
                 NotificationChannel(SAVE_CHANNEL, "Save logins", NotificationManager.IMPORTANCE_HIGH)
             )

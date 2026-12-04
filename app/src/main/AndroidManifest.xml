@@ -4,6 +4,8 @@
     <!-- Deliberately NO INTERNET permission, so this app cannot send data anywhere.
          The camera is only used to scan 2FA setup QR codes. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- needed only for the fallback "tap to save" autofill notification (Android 13+) -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- lets the app hide other apps' overlay windows while it is on screen (Android 12+) -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
