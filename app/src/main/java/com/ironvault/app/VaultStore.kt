@@ -270,6 +270,16 @@ class VaultStore(private val file: File) {
         save()
     }
 
+    /**
+     * Adds imported entries in ONE save (no per-entry history snapshots, no
+     * password-timestamp logic - that is the caller's job). Used by CSV import.
+     */
+    fun addImported(newEntries: List<Entry>) {
+        if (newEntries.isEmpty()) return
+        entries.addAll(newEntries)
+        save()
+    }
+
     /** Called after every successful save - the app keeps its anti-rollback bookkeeping in sync here. */
     var afterSave: (() -> Unit)? = null
 

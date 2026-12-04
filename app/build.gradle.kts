@@ -57,6 +57,17 @@ android {
             excludes += "/META-INF/versions/**"
         }
     }
+
+    lint {
+        // Android Lint is a CI gate: lintDebug must pass for the build to be green.
+        abortOnError = true
+        checkReleaseBuilds = true
+        warningsAsErrors = false
+        // dependency-age checks are Dependabot's job (see .github/dependabot.yml)
+        disable += "GradleDependency"
+        disable += "NewerVersionAvailable"
+        enable += "StopShip"
+    }
 }
 
 dependencies {

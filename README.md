@@ -46,11 +46,19 @@ Use the same password for the store and the key. Then turn it into text for KEYS
 (Windows PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("release.jks"))`)
 
 ## Building
-Every push to `main` runs the unit tests and the Rust-core checks first and, if they pass,
-builds the signed APK. Download it from the run's Artifacts ("IronVault-release-apk"). If the
-tests fail, download the "test-report" artifact and open index.html to see which one.
+Every push to `main` runs the unit tests, Android Lint and the Rust-core checks first and, if
+they pass, builds the signed APK. Download it from the run's Artifacts
+("IronVault-release-apk"). If the tests fail, download the "test-report" artifact and open
+index.html to see which one. Lint problems show up in the "lint-report" artifact.
 
 Pull requests only run the tests (no secrets needed).
+
+## Supply-chain integrity
+
+Every artifact Gradle downloads is checksum-verified against
+`gradle/verification-metadata.xml` (sha256, committed in the repository). After changing
+dependencies, regenerate it with `gradle --write-verification-metadata sha256` and review the
+diff before committing it. Android Lint runs in CI as a gate too.
 
 ## Native core (Rust)
 
@@ -61,6 +69,11 @@ the Rust tests must reproduce them exactly, a Rust-sealed vault file is opened (
 editable) by the Kotlin tests, and the generated bindings are smoke-tested against the
 compiled native library on every change. See `native/ironvault-core/README.md` and
 `docs/ANDROID_INTEGRATION.md`; the app's behavior itself is unchanged.
+
+The core IS wired in now (steps 1-3 of the integration plan): the bindings compile into the
+app, CI builds `libironvault_core.so` for all four ABIs into the APK, and TOTP, kit files and
+autofill matching run through Rust with a transparent fallback to the identical Kotlin
+implementation whenever the native library is not present.
 
 ## Running the tests yourself
     gradle testDebugUnitTest            # app unit tests (incl. Kotlin<->Rust golden vectors)

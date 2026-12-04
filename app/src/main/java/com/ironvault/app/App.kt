@@ -921,6 +921,7 @@ fun EditScreen(c: VaultController, id: String?) {
 @Composable
 fun SettingsScreen(c: VaultController) {
     var showErase by remember { mutableStateOf(false) }
+    var showCsvExportWarn by remember { mutableStateOf(false) }
     var p1 by remember { mutableStateOf("") }
     var p2 by remember { mutableStateOf("") }
     var perr by remember { mutableStateOf<String?>(null) }
@@ -1248,6 +1249,29 @@ fun SettingsScreen(c: VaultController) {
             OutlinedButton(onClick = { c.startImport() }, modifier = Modifier.fillMaxWidth()) {
                 Text("Restore from encrypted backup")
             }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Move data between password managers", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Import adds logins from a CSV exported by another password manager " +
+                            "(Bitwarden, Chrome, LastPass, KeePass, Firefox, ...). Your existing " +
+                            "entries are never changed, and duplicates are skipped.\n\n" +
+                            "Export writes an UNPROTECTED CSV file: every password in plain text, " +
+                            "readable by any app that can open it. Delete the file right after " +
+                            "importing it elsewhere.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(onClick = { c.startCsvImport() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Import logins from CSV")
+                    }
+                    OutlinedButton(
+                        onClick = { showCsvExportWarn = true },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Export logins as CSV (unprotected)") }
+                }
+            }
             OutlinedButton(
                 onClick = { showErase = true },
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
@@ -1352,6 +1376,27 @@ fun SettingsScreen(c: VaultController) {
                 TextButton(onClick = { showErase = false; c.requestGate(GateAction.ERASE_ALL) }) { Text("Erase") }
             },
             dismissButton = { TextButton(onClick = { showErase = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showCsvExportWarn) {
+        AlertDialog(
+            onDismissRequest = { showCsvExportWarn = false },
+            title = { Text("Export as plain-text CSV?") },
+            text = {
+                Text(
+                    "The file will contain every username and password as PLAIN TEXT - no encryption, " +
+                        "no Secret Key, nothing. Any person or app that gets the file can read all of it.\n\n" +
+                        "Do this only to move into another password manager, and delete the file as soon " +
+                        "as the import there worked."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showCsvExportWarn = false; c.requestGate(GateAction.EXPORT_CSV) }) {
+                    Text("I understand, export")
+                }
+            },
+            dismissButton = { TextButton(onClick = { showCsvExportWarn = false }) { Text("Cancel") } }
         )
     }
 }

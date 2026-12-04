@@ -27,6 +27,14 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri -> c.finishImport(uri) }
 
+    private val exportCsvLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri -> c.finishCsvExport(uri) }
+
+    private val importCsvLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> c.finishCsvImport(uri) }
+
     private val kitLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri -> c.finishKit(uri) }
@@ -48,6 +56,14 @@ class MainActivity : FragmentActivity() {
         c.importHook = {
             c.suppressLock = true
             importLauncher.launch(arrayOf("*/*"))
+        }
+        c.exportCsvHook = { name ->
+            c.suppressLock = true
+            exportCsvLauncher.launch(name)
+        }
+        c.importCsvHook = {
+            c.suppressLock = true
+            importCsvLauncher.launch(arrayOf("*/*"))
         }
         c.kitHook = { name ->
             c.suppressLock = true

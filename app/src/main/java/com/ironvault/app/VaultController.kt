@@ -59,6 +59,11 @@ enum class GateAction(val title: String, val explain: String) {
         "Export encrypted backup",
         "Confirm your master password to export a backup."
     ),
+    EXPORT_CSV(
+        "Export passwords as CSV (unprotected)",
+        "A CSV file contains your usernames and passwords as PLAIN TEXT - anyone or any app " +
+            "that gets the file can read every password in it. Confirm your master password to continue."
+    ),
     SHOW_KIT(
         "View Secret Key",
         "Confirm your master password to show the Secret Key / emergency kit."
@@ -120,6 +125,8 @@ class VaultController(private val activity: FragmentActivity) {
     var suppressLock = false
     var exportHook: (String) -> Unit = {}
     var importHook: () -> Unit = {}
+    var exportCsvHook: (String) -> Unit = {}
+    var importCsvHook: () -> Unit = {}
     var kitHook: (String) -> Unit = {}
 
     val needsTypedSecretKey: Boolean get() = skEnabled && !skOnDevice
@@ -739,6 +746,7 @@ class VaultController(private val activity: FragmentActivity) {
         when (action) {
             GateAction.CHANGE_PASSWORD -> gateAfterChangePassword = true
             GateAction.EXPORT_BACKUP -> startExport()
+            GateAction.EXPORT_CSV -> startCsvExport()
             GateAction.SHOW_KIT -> {
                 route = Route.Kit(false)
             }
@@ -924,6 +932,78 @@ class VaultController(private val activity: FragmentActivity) {
     }
 
     fun startExport() = exportHook("ironvault-backup.ivault")
+
+    /** CSV export is gated (plain text!) - this runs only after the password gate passed. */
+    fun startCsvExport() {
+        if (!store.isUnlocked()) {
+            toast("Unlock the vault first")
+            return
+        }
+        exportCsvHook(VaultTransfer.EXPORT_NAME)
+    }
+
+    fun finishCsvExport(uri: Uri?) {
+        suppressLock = false
+        if (uri == null) return
+        try {
+            val csv = VaultTransfer.exportRows(entries)
+            activity.contentResolver.openOutputStream(uri, "wt")!!.use {
+                it.write(Csv.write(csv).toByteArray(Charsets.UTF_8))
+            }
+            notice = "CSV saved - and it is UNPROTECTED.\n\n" +
+                "The file contains every username and password as plain text. Import it where you " +
+                "need it, then delete it (also from the trash / cloud sync of wherever you put it)."
+        } catch (e: Exception) {
+            toast("Couldn't save the CSV")
+        }
+    }
+
+    /** Adds entries from another password manager's CSV; existing entries are never changed. */
+    fun startCsvImport() {
+        if (!store.isUnlocked()) {
+            toast("Unlock the vault first")
+            return
+        }
+        importCsvHook()
+    }
+
+    fun finishCsvImport(uri: Uri?) {
+        suppressLock = false
+        if (uri == null) return
+        try {
+            val bytes = activity.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+            if (bytes.size > 10_000_000) throw IllegalArgumentException("too big")
+            val (parsed, skipped) = VaultTransfer.importEntries(String(bytes, Charsets.UTF_8))
+            if (parsed.isEmpty()) {
+                errorMsg = "No logins found in that CSV. Export from the other password manager as CSV and try again."
+                return
+            }
+            val existing = entries.map { VaultTransfer.duplicateKey(it) }.toHashSet()
+            var dup = 0
+            val fresh = mutableListOf<Entry>()
+            val seen = HashSet<String>()
+            for (e in parsed) {
+                val key = VaultTransfer.duplicateKey(e)
+                when {
+                    key in existing || key in seen -> dup++
+                    else -> {
+                        seen.add(key)
+                        fresh.add(e)
+                    }
+                }
+            }
+            store.addImported(fresh)
+            entries = store.entries.toList()
+            toast(
+                "Imported ${fresh.size} new entries" +
+                    (if (dup > 0) " ($dup duplicates skipped)" else "") +
+                    (if (skipped > 0) " ($skipped rows unreadable)" else "") +
+                    "."
+            )
+        } catch (e: Exception) {
+            errorMsg = "Couldn't read that CSV. Export from the other password manager as CSV and try again."
+        }
+    }
 
     fun finishExport(uri: Uri?) {
         suppressLock = false
