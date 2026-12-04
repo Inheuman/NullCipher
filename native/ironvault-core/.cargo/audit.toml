@@ -1,0 +1,10 @@
+# cargo audit configuration (https://github.com/rustsec/rust-audit-repo).
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0374: `basic-toml` is unmaintained (no fixed upgrade available).
+    # It is a transitive dependency of uniffi-bindgen's askama templating, reached
+    # only through the `bindgen` feature that generates Kotlin bindings at
+    # development time. It is not linked into libironvault_core.so and never runs
+    # on a device. Remove this entry once uniffi drops askama/basic-toml.
+    "RUSTSEC-2026-0374",
+]

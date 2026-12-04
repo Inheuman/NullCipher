@@ -1,6 +1,7 @@
 package com.ironvault.app
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import java.io.File
 import java.nio.file.Files
@@ -46,6 +47,8 @@ object DeviceSecret {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setKeySize(256)
+                // never usable while the device is locked (e.g. right after boot)
+                .setUnlockedDeviceRequired(true)
                 .build()
             val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
             kg.init(spec)
@@ -89,5 +92,15 @@ object DeviceSecret {
         } catch (e: Exception) {
             // ignore
         }
+    }
+
+    /** True when the wrapping key really lives in secure hardware; null = unknown. */
+    fun hardwareBacked(): Boolean? = try {
+        val secretKey = keyStore().getKey(ALIAS, null) as? SecretKey ?: return null
+        val factory = javax.crypto.SecretKeyFactory.getInstance(secretKey.algorithm, "AndroidKeyStore")
+        val info = factory.getKeySpec(secretKey, KeyInfo::class.java)
+        info.isInsideSecureHardware
+    } catch (e: Exception) {
+        null
     }
 }

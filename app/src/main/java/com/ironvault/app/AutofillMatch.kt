@@ -1,0 +1,113 @@
+package com.ironvault.app
+
+/**
+ * Decides which vault entries may be offered to a given app or web site.
+ *
+ * Autofill must never offer logins to the wrong recipient: a fake login page must not be able
+ * to receive your bank password just because you tapped the wrong item. The rule is strict:
+ * an entry is offered ONLY when
+ *   - the entry's Website field points at the SAME web domain the browser is on (compared on
+ *     the registrable domain, so accounts.example.com matches example.com), or
+ *   - the entry's Website field is an explicit app link ("androidapp://com.example.app") that
+ *     names the requesting app's package.
+ * Entries without a Website field are never offered. If nothing matches, autofill offers
+ * nothing (you can still copy from the app).
+ */
+object AutofillMatch {
+
+    // two-label public suffixes that need three labels to reach the registrable domain
+    private val MULTI_PART_SUFFIXES = setOf(
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk",
+        "com.au", "net.au", "org.au", "id.au",
+        "co.jp", "or.jp", "ne.jp", "ac.jp",
+        "com.br", "net.br", "org.br",
+        "com.mx", "com.ar", "com.tr", "com.cn", "com.tw", "com.hk", "com.sg", "com.my",
+        "co.in", "co.nz", "co.za", "co.kr", "com.ru", "com.ua", "co.il",
+        "github.io", "appspot.com", "herokuapp.com", "web.app", "pages.dev",
+    )
+
+    private const val APP_SCHEME = "androidapp://"
+
+    /** True when the Website field is an explicit link to an Android app package. */
+    fun isAppLink(url: String): Boolean = url.trim().lowercase().startsWith(APP_SCHEME)
+
+    /** The package named by an "androidapp://com.example.app" Website field, or null. */
+    fun appPackageOf(url: String): String? {
+        val u = url.trim()
+        if (!isAppLink(u)) return null
+        val pkg = u.substring(APP_SCHEME.length).trim().lowercase()
+        // strictly a package name: letters/digits/dots/underscores, no paths or spaces
+        return if (pkg.matches(Regex("[a-z0-9_]+(\\.[a-z0-9_]+)+"))) pkg else null
+    }
+
+    /**
+     * The host of a Website field value. Accepts full URLs ("https://mail.site.com/x"),
+     * bare domains ("site.com") and app links (returns null - use appPackageOf).
+     */
+    fun hostOf(url: String): String? {
+        val u = url.trim()
+        if (u.isEmpty()) return null
+        if (isAppLink(u)) return null
+        val host = if (u.contains("://")) {
+            // java.net.URI is strict; fall back to manual parsing for sloppy input
+            try {
+                java.net.URI(u).host
+            } catch (e: Exception) {
+                manualHost(u)
+            } ?: manualHost(u)
+        } else {
+            manualHost(u)
+        }
+        return host?.lowercase()?.trimEnd('.')?.takeIf { it.contains('.') && !it.contains(' ') }
+    }
+
+    /** Parses the authority part of something like "https://accounts.site.com:443/page" or "site.com". */
+    private fun manualHost(s: String): String? {
+        val afterScheme = if (s.contains("://")) s.substringAfter("://") else s
+        val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        // drop user@pass@, then :port
+        val host = authority.substringAfterLast('@').substringBefore(':')
+        return host.takeIf { it.isNotEmpty() && !it.contains(' ') }
+    }
+
+    /** The registrable domain: "www.accounts.example.co.uk" -> "example.co.uk". */
+    fun baseDomain(host: String): String? {
+        val h = host.trim().lowercase().removePrefix("www.").trimEnd('.')
+        val labels = h.split('.').filter { it.isNotEmpty() }
+        if (labels.size < 2) return null
+        val lastTwo = labels.takeLast(2).joinToString(".")
+        return if (MULTI_PART_SUFFIXES.contains(lastTwo)) {
+            labels.takeLast(3).joinToString(".")
+        } else {
+            lastTwo
+        }
+    }
+
+    /** Extracts the web domain from a FillContext web-domain Uri host, defensively. */
+    fun cleanWebDomain(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val host = raw.trim().lowercase().substringBefore(':').removePrefix("www.").trimEnd('.')
+        return host.takeIf { it.contains('.') && !it.contains(' ') }
+    }
+
+    /**
+     * The actual match rule used by autofill. Both arguments may be null (unknown);
+     * when nothing can be verified, nothing matches.
+     */
+    fun entryMatches(entry: Entry, webDomain: String?, appPackage: String?): Boolean {
+        val url = entry.url.trim()
+        if (url.isEmpty()) return false
+        if (webDomain != null) {
+            // browser context: ONLY web-domain matching counts, so an app-link entry is
+            // never offered while a web page is asking (and vice versa, see below)
+            val entryHost = hostOf(url) ?: return false
+            val a = baseDomain(entryHost) ?: return false
+            val b = baseDomain(webDomain) ?: return false
+            return a == b
+        }
+        if (isAppLink(url)) {
+            return appPackage != null && appPackageOf(url) == appPackage.lowercase()
+        }
+        return false
+    }
+}

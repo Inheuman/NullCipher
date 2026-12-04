@@ -29,5 +29,44 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Autofill: optional, off until the user turns it on in Settings AND enables the
+             service in the system settings. The service never sees plaintext while the vault
+             is locked - filling goes through AutofillAuthActivity, which asks first. -->
+        <service
+            android:name=".VaultAutofillService"
+            android:exported="true"
+            android:label="@string/autofill_service_label"
+            android:permission="android.permission.BIND_AUTOFILL_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.autofill.AutofillService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.autofill"
+                android:resource="@xml/autofill_service_config" />
+        </service>
+
+        <activity
+            android:name=".AutofillAuthActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.IronVault" />
+
+        <activity
+            android:name=".AutofillSaveActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.IronVault" />
+
+        <!-- Lets "open attachment" hand a decrypted temp file to a viewer app. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.ironvault.app.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

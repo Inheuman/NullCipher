@@ -1,6 +1,7 @@
 package com.ironvault.app
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -34,6 +35,8 @@ object BioKeys {
                 .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
                 .setInvalidatedByBiometricEnrollment(true)
                 .setIsStrongBoxBacked(strongBox)
+                // the key may only be used while the device is unlocked, never e.g. right after boot
+                .setUnlockedDeviceRequired(true)
                 .build()
 
         val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
@@ -44,6 +47,19 @@ object BioKeys {
             kg.init(spec(false))
             kg.generateKey()
         }
+    }
+
+    /**
+     * True when the key really lives in secure hardware (TEE / StrongBox).
+     * Null = unknown (the key doesn't exist yet, or the device doesn't expose the flag).
+     */
+    fun hardwareBacked(): Boolean? = try {
+        val secretKey = key()
+        val factory = javax.crypto.SecretKeyFactory.getInstance(secretKey.algorithm, "AndroidKeyStore")
+        val info = factory.getKeySpec(secretKey, KeyInfo::class.java)
+        info.isInsideSecureHardware
+    } catch (e: Exception) {
+        null
     }
 
     fun encryptCipher(): Cipher {

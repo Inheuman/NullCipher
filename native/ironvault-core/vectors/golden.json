@@ -1,0 +1,606 @@
+{
+  "argon2": [
+    {
+      "p": 1,
+      "password": "password",
+      "salt": "AQEBAQEBAQEBAQEBAQEBAQ==",
+      "t": 1,
+      "m": 1024,
+      "out": "aXBIS3nKX+FWHg2QUupcci4maV0bDObaWZH1UCAx13I="
+    },
+    {
+      "p": 1,
+      "password": "correct horse battery staple",
+      "salt": "AgICAgICAgICAgICAgICAg==",
+      "t": 2,
+      "m": 1024,
+      "out": "OHI9gxKCv74YV2Be+iFtCTGLm+/qkZE08h/fGgO1NI0="
+    },
+    {
+      "p": 1,
+      "password": "pässwörd🔑",
+      "salt": "AwMDAwMDAwMDAwMDAwMDAw==",
+      "t": 1,
+      "m": 1024,
+      "out": "GwdG/W8sJG4c8SAR2c4Trb+AbyXObsRjnoWAs3whcEg="
+    }
+  ],
+  "totp": {
+    "base32_decode": [
+      {
+        "in": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+        "out": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA="
+      },
+      {
+        "in": "MZXW6===",
+        "out": "Zm9v"
+      },
+      {
+        "in": "gezd gnbv-gy3t qojq GEZDGNBVGY3TQOJQ",
+        "out": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA="
+      },
+      {
+        "in": "ABC1",
+        "out": null
+      },
+      {
+        "in": "hello!",
+        "out": null
+      },
+      {
+        "in": "",
+        "out": ""
+      }
+    ],
+    "parse_uri": [
+      {
+        "period": 30,
+        "digits": 6,
+        "secret": "JBSWY3DPEHPK3PXP",
+        "ok": true,
+        "title": "Example",
+        "uri": "otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+        "account": "alice@google.com",
+        "algo": "SHA1"
+      },
+      {
+        "period": 60,
+        "digits": 8,
+        "secret": "JBSWY3DPEHPK3PXP",
+        "ok": true,
+        "title": "Corp",
+        "uri": "otpauth://totp/Corp:bob?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=8&period=60",
+        "account": "bob",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "digits": 6,
+        "secret": "HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ",
+        "ok": true,
+        "title": "ACME Co",
+        "uri": "otpauth://totp/ACME%20Co:john.doe%40email.com?secret=HXDMVJECJJWSRB3HWIZR4IFUGFTMXBOZ&issuer=ACME%20Co",
+        "account": "john.doe@email.com",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "digits": 6,
+        "secret": "JBSWY3DPEHPK3PXP",
+        "ok": true,
+        "title": "alice",
+        "uri": "otpauth://totp/alice?secret=JBSWY3DPEHPK3PXP",
+        "account": "alice",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "digits": 6,
+        "secret": "JBSWY3DPEHPK3PXP",
+        "ok": true,
+        "title": "x",
+        "uri": "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=12&period=5&algorithm=MD5",
+        "account": "x",
+        "algo": "SHA1"
+      },
+      {
+        "ok": false,
+        "uri": "otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1"
+      },
+      {
+        "ok": false,
+        "uri": "otpauth://totp/x"
+      },
+      {
+        "ok": false,
+        "uri": "otpauth://totp/x?secret="
+      },
+      {
+        "ok": false,
+        "uri": "otpauth://totp/x?secret=not-base32-1!"
+      },
+      {
+        "ok": false,
+        "uri": "https://example.com"
+      },
+      {
+        "ok": false,
+        "uri": "otpauth-migration://offline?data=abc"
+      },
+      {
+        "ok": false,
+        "uri": ""
+      }
+    ],
+    "code": [
+      {
+        "period": 30,
+        "code": "94287082",
+        "time_ms": 59000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "code": "46119246",
+        "time_ms": 59000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "code": "90693936",
+        "time_ms": 59000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA==",
+        "algo": "SHA512"
+      },
+      {
+        "period": 30,
+        "code": "07081804",
+        "time_ms": 1111111109000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "code": "68084774",
+        "time_ms": 1111111109000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "code": "25091201",
+        "time_ms": 1111111109000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA==",
+        "algo": "SHA512"
+      },
+      {
+        "period": 30,
+        "code": "14050471",
+        "time_ms": 1111111111000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "code": "67062674",
+        "time_ms": 1111111111000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "code": "99943326",
+        "time_ms": 1111111111000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA==",
+        "algo": "SHA512"
+      },
+      {
+        "period": 30,
+        "code": "89005924",
+        "time_ms": 1234567890000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "code": "91819424",
+        "time_ms": 1234567890000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "code": "93441116",
+        "time_ms": 1234567890000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA==",
+        "algo": "SHA512"
+      },
+      {
+        "period": 30,
+        "code": "69279037",
+        "time_ms": 2000000000000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "code": "90698825",
+        "time_ms": 2000000000000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "code": "38618901",
+        "time_ms": 2000000000000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA==",
+        "algo": "SHA512"
+      },
+      {
+        "period": 30,
+        "code": "65353130",
+        "time_ms": 20000000000000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 30,
+        "code": "77737706",
+        "time_ms": 20000000000000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      },
+      {
+        "period": 30,
+        "code": "47863826",
+        "time_ms": 20000000000000,
+        "digits": 8,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNA==",
+        "algo": "SHA512"
+      },
+      {
+        "period": 30,
+        "code": "287082",
+        "time_ms": 59000,
+        "digits": 6,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=",
+        "algo": "SHA1"
+      },
+      {
+        "period": 60,
+        "code": "0024127",
+        "time_ms": 1700000123456,
+        "digits": 7,
+        "secret": "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        "algo": "SHA256"
+      }
+    ],
+    "base32_encode": [
+      {
+        "in": "Zm9v",
+        "out": "MZXW6"
+      },
+      {
+        "in": "",
+        "out": ""
+      },
+      {
+        "in": "AP9/Aw==",
+        "out": "AD7X6AY"
+      }
+    ]
+  },
+  "kit": [{
+    "file": "{\"p\":1,\"ct\":\"o8xFH7zMfUiRICHCGGysm3futX/VnJkApNMA/8TyTeF1MSDyD9i+LPkwuc/S/gcND6kGjyYU8JI8/BOFZw9lj/hB8kRmzuesSOB+65LrBvGalaDgDr+YIdMmaZCiwdCvthSfy4AjTERas8gKbfvtfafXFA7nLLxzHnDTrdsj/MX4WiM8qUgqQ6bNqLTVmMeRrsetA1E9NBJAlR5oci7aWDD93zAphx493P9Nr51GA7+vFAdy7tTWH0z+Lhn6Mg53nB0LSrLT1lCxcJImd0wfwSUIlmqPijkWEl1r9LYuwFFHKIQqKsuXP//1UqHNkBGK+mHA0GS8V4qOc2SpJLW+JsuHKZQVAtMQHi4YJ37fdlUvDDLeX7LDeVl+bD7kFKXwBmgGgy/Vsvog7KOIFatWh8KY\",\"salt\":\"FJMjXXquWtxEGk/X/ZsC1g==\",\"t\":3,\"v\":1,\"fmt\":\"ironvault-kit\",\"m\":65536}",
+    "name": "default",
+    "passphrase": "kit passphrase 4 words long",
+    "expected_text": "IRONVAULT EMERGENCY KIT (encrypted)\n\nSecret Key: AMFB-CGA7-EYWT-IO2C-JFIF-OXTF-NRZX-VAMI\n\nYou need this Secret Key AND your master password to open an IronVault backup on a new phone.\nThis file is encrypted with your kit passphrase, so syncing it is acceptable.\nNever share it.\n"
+  }],
+  "aead": [
+    {
+      "ciphertext": "X+K5xR/FQZfs9FTzEmt6jNmt/Q/nV4gQaazu",
+      "blob": "uZ/igInfaRyR1DPgX+K5xR/FQZfs9FTzEmt6jNmt/Q/nV4gQaazu",
+      "aad": "YWFkIGNvbnRleHQgc3RyaW5n",
+      "plaintext": "aGVsbG8gdmF1bHQ=",
+      "nonce": "uZ/igInfaRyR1DPg",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    },
+    {
+      "ciphertext": "vYnsK69j53aa4Eq9bZRXY33fLVd83k9IcxBTS3n15fU05jgXaL9t03uputJTRVQ4Gry348+YlK2ZZ+TVgUQUfAHs2kYARELHX6hg/g7y7OU=",
+      "blob": "CmK3EQedILTnbspSvYnsK69j53aa4Eq9bZRXY33fLVd83k9IcxBTS3n15fU05jgXaL9t03uputJTRVQ4Gry348+YlK2ZZ+TVgUQUfAHs2kYARELHX6hg/g7y7OU=",
+      "aad": "aXJvbnZhdWx0OnYzOmRhdGE6eDox",
+      "plaintext": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw==",
+      "nonce": "CmK3EQedILTnbspS",
+      "key": "AQYLEBUaHyQpLjM4PUJHTFFWW2Blam90eX6DiI2Sl5w="
+    },
+    {
+      "ciphertext": "sSXGLjC+lECT4E3yXNnO5w==",
+      "blob": "ujgHQuvaCo95O0qzsSXGLjC+lECT4E3yXNnO5w==",
+      "aad": "",
+      "plaintext": "",
+      "nonce": "ujgHQuvaCo95O0qz",
+      "key": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="
+    }
+  ],
+  "autofill": {
+    "host_of": [
+      {
+        "in": "https://mail.example.com/login?next=/x",
+        "out": "mail.example.com"
+      },
+      {
+        "in": "example.com",
+        "out": "example.com"
+      },
+      {
+        "in": "https://example.com:443/page",
+        "out": "example.com"
+      },
+      {
+        "in": "https://user:pass@example.com/x",
+        "out": "example.com"
+      },
+      {
+        "in": "HTTP://EXAMPLE.COM",
+        "out": "example.com"
+      },
+      {
+        "in": "androidapp://com.example.app",
+        "out": null
+      },
+      {
+        "in": "",
+        "out": null
+      },
+      {
+        "in": "not a domain",
+        "out": null
+      }
+    ],
+    "entry_matches": [
+      {
+        "web_domain": "example.com",
+        "app_package": null,
+        "match": true,
+        "url": "https://example.com"
+      },
+      {
+        "web_domain": "accounts.example.com",
+        "app_package": null,
+        "match": true,
+        "url": "https://example.com"
+      },
+      {
+        "web_domain": "www.example.com",
+        "app_package": null,
+        "match": true,
+        "url": "https://example.com"
+      },
+      {
+        "web_domain": "evil.example.org",
+        "app_package": null,
+        "match": false,
+        "url": "https://mybank.example.com"
+      },
+      {
+        "web_domain": "mybank.example.org",
+        "app_package": null,
+        "match": false,
+        "url": "https://mybank.example.com"
+      },
+      {
+        "web_domain": "badguy-mybank.com",
+        "app_package": null,
+        "match": false,
+        "url": "https://mybank.example.com"
+      },
+      {
+        "web_domain": "login.portal.example.com",
+        "app_package": null,
+        "match": true,
+        "url": "https://mybank.example.com/login"
+      },
+      {
+        "web_domain": "news.bbc.co.uk",
+        "app_package": null,
+        "match": true,
+        "url": "https://www.bbc.co.uk/news"
+      },
+      {
+        "web_domain": "fakebbc.co.uk",
+        "app_package": null,
+        "match": false,
+        "url": "https://www.bbc.co.uk/news"
+      },
+      {
+        "web_domain": null,
+        "app_package": "com.example.mobilebank",
+        "match": true,
+        "url": "androidapp://com.example.mobilebank"
+      },
+      {
+        "web_domain": null,
+        "app_package": "com.example.mobilebank.evil",
+        "match": false,
+        "url": "androidapp://com.example.mobilebank"
+      },
+      {
+        "web_domain": null,
+        "app_package": "com.evil.app",
+        "match": false,
+        "url": "androidapp://com.example.mobilebank"
+      },
+      {
+        "web_domain": "example.com",
+        "app_package": "com.example.mobilebank",
+        "match": false,
+        "url": "androidapp://com.example.mobilebank"
+      },
+      {
+        "web_domain": "example.com",
+        "app_package": "com.example.app",
+        "match": false,
+        "url": ""
+      },
+      {
+        "web_domain": "example.com",
+        "app_package": null,
+        "match": false,
+        "url": "   "
+      },
+      {
+        "web_domain": null,
+        "app_package": null,
+        "match": false,
+        "url": "https://example.com"
+      },
+      {
+        "web_domain": null,
+        "app_package": "com.other.app",
+        "match": false,
+        "url": "https://example.com"
+      },
+      {
+        "web_domain": "example.com",
+        "app_package": null,
+        "match": true,
+        "url": "example.com"
+      },
+      {
+        "web_domain": "mail.example.com",
+        "app_package": null,
+        "match": true,
+        "url": "example.com"
+      },
+      {
+        "web_domain": "example.com.",
+        "app_package": null,
+        "match": true,
+        "url": "https://EXAMPLE.com"
+      }
+    ],
+    "clean_web_domain": [
+      {
+        "in": "Example.com:443",
+        "out": "example.com"
+      },
+      {
+        "in": "www.example.com.",
+        "out": "example.com"
+      },
+      {
+        "in": "not a domain",
+        "out": null
+      },
+      {
+        "in": "",
+        "out": null
+      }
+    ],
+    "base_domain": [
+      {
+        "in": "accounts.example.com",
+        "out": "example.com"
+      },
+      {
+        "in": "www.example.com",
+        "out": "example.com"
+      },
+      {
+        "in": "example.com",
+        "out": "example.com"
+      },
+      {
+        "in": "shop.example.co.uk",
+        "out": "example.co.uk"
+      },
+      {
+        "in": "www.bbc.co.uk",
+        "out": "bbc.co.uk"
+      },
+      {
+        "in": "user.github.io",
+        "out": "user.github.io"
+      },
+      {
+        "in": "other.github.io",
+        "out": "other.github.io"
+      },
+      {
+        "in": "localhost",
+        "out": null
+      }
+    ],
+    "app_package_of": [
+      {
+        "in": "androidapp://com.example.app",
+        "out": "com.example.app"
+      },
+      {
+        "in": "ANDROIDAPP://COM.EXAMPLE.APP",
+        "out": "com.example.app"
+      },
+      {
+        "in": "androidapp://com.example.app/settings",
+        "out": null
+      },
+      {
+        "in": "androidapp://hello",
+        "out": null
+      },
+      {
+        "in": "https://example.com",
+        "out": null
+      }
+    ]
+  },
+  "mix": [
+    {
+      "secret_key": "AwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+      "password_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+      "out": "Z9arTGmC/Wazk/GRecxrB9FW7I4Gm0KbNWqndXDq29o="
+    },
+    {
+      "secret_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQ=",
+      "password_key": "aXBIS3nKX+FWHg2QUupcci4maV0bDObaWZH1UCAx13I=",
+      "out": "92peoeLfIp96ydsnGIXA1bdRLONX6+StSOGEg/zKdqQ="
+    }
+  ],
+  "vault": [
+    {
+      "secret_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQ=",
+      "entries_json": "[{\"notes\":\"work mail\",\"attachments\":[{\"size\":4,\"data\":\"YWJjZA==\",\"mime\":\"text/plain\",\"name\":\"ssh key.txt\",\"id\":\"a1\"}],\"kind\":\"login\",\"totpPeriod\":30,\"totpDigits\":6,\"history\":[],\"title\":\"Mail\",\"url\":\"https://mail.example.com\",\"pwUpdated\":1700000000000,\"password\":\"pa55word!\",\"totpSecret\":\"JBSWY3DPEHPK3PXP\",\"id\":\"e-mail\",\"totpAlgo\":\"SHA1\",\"username\":\"me@example.com\"},{\"notes\":\"\",\"attachments\":[],\"kind\":\"login\",\"totpPeriod\":30,\"totpDigits\":6,\"history\":[],\"title\":\"Bank\",\"url\":\"androidapp://com.example.mobilebank\",\"pwUpdated\":0,\"password\":\"hunter22222\",\"totpSecret\":\"\",\"id\":\"e-bank\",\"totpAlgo\":\"SHA1\",\"username\":\"bob\"},{\"notes\":\"some secret note text\",\"attachments\":[],\"kind\":\"note\",\"totpPeriod\":30,\"totpDigits\":6,\"history\":[],\"title\":\"Note\",\"url\":\"\",\"pwUpdated\":0,\"password\":\"\",\"totpSecret\":\"\",\"id\":\"e-note\",\"totpAlgo\":\"SHA1\",\"username\":\"\"},{\"notes\":\"\",\"attachments\":[],\"kind\":\"login\",\"totpPeriod\":30,\"totpDigits\":6,\"history\":[{\"password\":\"v1pass\",\"totpSecret\":\"\",\"notes\":\"\",\"kind\":\"login\",\"totpPeriod\":30,\"totpDigits\":6,\"time\":1796347539595,\"title\":\"Original\",\"totpAlgo\":\"SHA1\",\"url\":\"\",\"username\":\"\",\"pwUpdated\":0}],\"title\":\"Edited\",\"url\":\"\",\"pwUpdated\":0,\"password\":\"v2pass\",\"totpSecret\":\"\",\"id\":\"e-hist\",\"totpAlgo\":\"SHA1\",\"username\":\"\"}]",
+      "password": "correct horse battery staple",
+      "file": "{\"vid\":\"eC5GaWAUMZ9itdiina8imA==\",\"p\":1,\"rev\":6,\"dv\":3,\"salt\":\"HBAmPDF4uSJswGu7oXCUyA==\",\"t\":3,\"data\":\"wIv0+C6mTZP34PRSwwj0g4H6PwR6NDvED26sctlIjUgLvCn65Sa/xaPNLDe87VZjhSN3Wf3rIwk59wQDCkgPeqO7GB1QsQ8ZFqBbhCu7FbeMxp97j054rzzBLhfx50z3L8HAh5IOE22SKC/eiU5uQVMkbucKHiyIOutLUAmxTUW1K5m3eACPmTi6njDh4tZ5XZMc9E53xRcYqZZo+jEBj8/NHM9FGjDE3sQfutzg93MOpb+ZZPes65ZGXqMNvwWC901+hKs7gDOU5DZeSkGGd5BZePfXSqpzV/GRKARqsqGfaBisEH3bOnuJSQ4G5s0ylltCmpYfL1XPDIN3PpnsJhMaR2HRhDtL1JdnlwrpwaYGtPiT4APTyPPN8TZ1h3MhFoQoukXTn9VIuDE2YoErrC5cbhmBahnLmf7DuY4jcl/4r1HeAm4BU98vG3Bs43yl2/KV50gcJqXtYklQm/LeBLjLmZOGSNc84X84zcjC9CUJG1hlDqmEtW9INEvFJVaWieTe/nBFnFCIWIbOd6rBA8pnrHU4gAYev7XxcPoVDFDt6l7vgI6Ka9OwOG+dOt/KlFN39yf+LQvVhy8Ukq1bII5FO9h++ii9K5H7qqvwP3a5rX8x2BfGgKti3EgYnZ6ZAEA5LlqOiORF0fgfcpWTiZyS0ZtjHkbqcXVrySEkA6jfUDM99rjxqIabmqf+T1DCZfNGQeQpQfXR1EtNdDRVdhAnO3ynTPwFAVAYDCRMKs+irydRkrF0ZBEg5rGawsIcs/q0/4hYLfYE4LCSOBDhWye6MQJTi2UMadnmzYTo2W6RHJwqDgYDjPg9IAenmUIE6GKc/UdF/lb2a4MMifmJyZlmMAgscV/6+/GiIcVD6kkALy5KaRBtmoa4u72Frg8v92uJoHHxCGNYdi43EVAOucF1HX0VKMj6SgVgTU55wjp1zSfLDhSJw7ZfHFcdcVAr0e1i3p7RYE28uRW7MWtUlPlx7QJAdhv56pw4stckwoY2t+MbK3AeqAI4trTCiGHXgaChECvt46SZ4sAp2vXj0V10YStEKlGqPxwU0sG1ihOYs+3J6Ch7WMJa1alNZj6bdu1I64fcUsyMRvPOCYjJ1nEUKNqKIBDtREnzma4e/LMXJllB64SBCWrEeXQA1rs8synfiZZMR0N674iXf5hhbCrqv1c6le2NOXEmiAGmtmmEXCveSP0HvGfy4b4KlG+MD7pO5VcAUH/0UniKz5MiEcPVbMae3oIjzlDBmVbh8DKgZXZzwvIn0cZxxNV+2FdIcV+CfcSMwhNhrA3bD3im9S6WnHTD+yL8ZS3NmB+PqPgma0beFWeH7hozH781ALeLo1mXGMNW8varEP8zBU7cXmPzUc0jZXjhFww7GsjWS5aRF/NqpbtqfR3uVvGqZ0fSZCkynL4gUy37ufbca97Y2wEs4KQwyIVrMO/C/ATPcGoNPmNhjzHKDASmiSB86b5ZNPJicYO9gEw3TU1ZwViRM68HQw+d/CKfUdVyyCV7R2mwn1rYupcujaS/Oj1AAKLnyCku8BNrx72GiR+/mXwtZMrkytcp4jOgUOVGPcW+EXTYmBv0vvqeTI03W1YF5t0iCeVr5gOCMLHh86uX2S6bcMWBzPhRpO0sF4HIan9+ZPRekeiw+1fAT6cHu8+37qe6lLnlWHc+iOak4PpZ/6CDXKH0foxNDA==\",\"v\":2,\"sk\":1,\"m\":65536,\"wrap\":\"PjN7QpFadSmjtvapoesWf3t1keq4l7gz6489juvLM/KenT3M1fVrNL144aTP9313fabHDl1xRGAw+EtJ\",\"wv\":3}",
+      "name": "standard",
+      "maximum": false
+    },
+    {
+      "secret_key": "AQIDBAUGBwgJCgsMDQ4PEBESExQ=",
+      "entries_json": "[{\"notes\":\"\",\"attachments\":[],\"kind\":\"login\",\"totpPeriod\":30,\"totpDigits\":6,\"history\":[],\"title\":\"Max Vault Entry\",\"url\":\"\",\"pwUpdated\":0,\"password\":\"pa55max\",\"totpSecret\":\"\",\"id\":\"e-max\",\"totpAlgo\":\"SHA1\",\"username\":\"\"}]",
+      "password": "correct horse battery staple",
+      "file": "{\"vid\":\"NuJIsYzpK8yTUDJsYn7Ftw==\",\"p\":1,\"rev\":2,\"dv\":3,\"salt\":\"3WnYKlrVe0+sUE9rferQQg==\",\"t\":4,\"data\":\"+rVQAahRzaqPsO7HXjGzjfb7ackDLtqwKVfHzBeNktwe3Cw6lc7xScHIBkYLqfQKLKpe9oHaHYGj4LasjqhTT7H0DZkOBrA9O59tok/p5qMLvU0pZBg//srh7Etl1LktdbVvha6pZueletsdvWnQnF0T0EKH6c9Sm8ZsaIdnlMPrwY/b1wyy6M3L5/N/59QNWqRynPTgfvTNF5sAKLnTbFz4HfNEr+Fl94dI3vgKaPDIDB2TbnxqIltrY0cVGEfdVmMk8VBBC/REcelTIqaXWRkd4jE6qNOg9mn8yHjiI+Q3xL+luPqO6zbjw8HgRA8tzK1dv5Uurakn\",\"v\":2,\"sk\":1,\"m\":131072,\"wrap\":\"iuAZyVUy0aBPfklL8o3kXa9ShRM1mMwzlofGLITGyjl+cnr2Q6ZiNDc23nndV4IEKrz+bo9rWaD3bDwZ\",\"wv\":3}",
+      "name": "maximum",
+      "maximum": true
+    }
+  ]
+}

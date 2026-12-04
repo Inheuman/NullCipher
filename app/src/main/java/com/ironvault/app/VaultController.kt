@@ -8,8 +8,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.util.Base64
 import android.widget.Toast
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
@@ -33,13 +35,50 @@ sealed interface Route {
     data class Detail(val id: String) : Route
     data class Edit(val id: String?) : Route
     data object Settings : Route
+    data object Health : Route
     data class Kit(val firstTime: Boolean) : Route
 }
 
 fun passwordProblem(pw: String, confirm: String): String? = when {
     pw.length < 12 -> "Use at least 12 characters (a passphrase of 4+ random words is ideal)."
     pw != confirm -> "The two passwords don't match."
-    else -> null
+    else -> PasswordStrength.rejectionReason(pw)
+}
+
+/**
+ * Sensitive actions that ask for the master password again, even when the vault is open.
+ * This is the "Maximum protection" pattern applied everywhere it matters.
+ */
+enum class GateAction(val title: String, val explain: String) {
+    CHANGE_PASSWORD(
+        "Change master password",
+        "Confirm your CURRENT master password to continue. A thief holding your unlocked phone " +
+            "must not be able to set a new password and lock you out."
+    ),
+    EXPORT_BACKUP(
+        "Export encrypted backup",
+        "Confirm your master password to export a backup."
+    ),
+    SHOW_KIT(
+        "View Secret Key",
+        "Confirm your master password to show the Secret Key / emergency kit."
+    ),
+    DISABLE_BIO(
+        "Turn off biometric unlock",
+        "Confirm your master password to turn off biometric unlock."
+    ),
+    ERASE_ALL(
+        "Erase everything",
+        "Confirm your master password to erase the vault from this device."
+    ),
+    IMPORT_BACKUP(
+        "Restore a backup",
+        "Confirm your master password to replace the current vault with the backup."
+    ),
+    TOTP_REVEAL(
+        "Show authenticator codes",
+        "Confirm your master password to show and copy one-time codes."
+    ),
 }
 
 class VaultController(private val activity: FragmentActivity) {
@@ -63,8 +102,19 @@ class VaultController(private val activity: FragmentActivity) {
     var pwDays by mutableIntStateOf(prefs.getInt("pw_days", 7))
     var maxArgon by mutableStateOf(store.isMaximum())
     var privateKeyboard by mutableStateOf(prefs.getBoolean("private_kb", true))
+    var inactivityMin by mutableIntStateOf(prefs.getInt("inactivity_min", 5))
+    var eraseAfter by mutableIntStateOf(prefs.getInt("erase_after", 0))
+    var autofillOn by mutableStateOf(prefs.getBoolean("autofill_enabled", false))
+    var totpLockOn by mutableStateOf(prefs.getBoolean("totp_lock", false))
 
-    val needsTypedSecretKey: Boolean get() = skEnabled && !skOnDevice
+    /** The password gate: a sensitive action waiting for the current master password. */
+    var gate by mutableStateOf<GateAction?>(null)
+        private set
+    var gateError by mutableStateOf<String?>(null)
+
+    /** Set once TOTP codes were revealed for this unlock session (only used when totpLockOn). */
+    var totpUnlocked by mutableStateOf(false)
+        private set
 
     /** Set while a system file picker is open, so the vault doesn't lock itself. */
     var suppressLock = false
@@ -72,11 +122,18 @@ class VaultController(private val activity: FragmentActivity) {
     var importHook: () -> Unit = {}
     var kitHook: (String) -> Unit = {}
 
+    val needsTypedSecretKey: Boolean get() = skEnabled && !skOnDevice
+
     fun toast(m: String) {
         Toast.makeText(activity, m, Toast.LENGTH_SHORT).show()
     }
 
     // ---------- "type your master password every so often" ----------
+    //
+    // The biometric window is measured with SystemClock.elapsedRealtime(), the phone's
+    // monotonic "since boot" clock. Setting the wall clock back can no longer stretch it.
+    // elapsedRealtime() resets on reboot - and rebooting also invalidates the window via
+    // the boot counter, so the combination is safe.
 
     private fun bootCount(): Int = try {
         Settings.Global.getInt(activity.contentResolver, Settings.Global.BOOT_COUNT)
@@ -86,7 +143,7 @@ class VaultController(private val activity: FragmentActivity) {
 
     private fun markPasswordUnlock() {
         prefs.edit()
-            .putLong("last_pw", System.currentTimeMillis())
+            .putLong("last_pw_elapsed", SystemClock.elapsedRealtime())
             .putInt("boot", bootCount())
             .apply()
     }
@@ -94,10 +151,10 @@ class VaultController(private val activity: FragmentActivity) {
     /** Biometrics are only allowed shortly after a real password unlock, and never after a restart. */
     fun bioAllowed(): Boolean {
         if (!store.hasBio()) return false
-        val last = prefs.getLong("last_pw", 0L)
+        val last = prefs.getLong("last_pw_elapsed", 0L)
         if (last == 0L) return false
         if (prefs.getInt("boot", -2) != bootCount()) return false
-        val age = System.currentTimeMillis() - last
+        val age = SystemClock.elapsedRealtime() - last
         return age >= 0 && age <= pwDays * 86_400_000L
     }
 
@@ -109,6 +166,100 @@ class VaultController(private val activity: FragmentActivity) {
     fun updatePwDays(d: Int) {
         pwDays = d
         prefs.edit().putInt("pw_days", d).apply()
+    }
+
+    fun updateInactivityMin(m: Int) {
+        inactivityMin = m
+        prefs.edit().putInt("inactivity_min", m).apply()
+    }
+
+    fun updateEraseAfter(n: Int) {
+        eraseAfter = n
+        prefs.edit().putInt("erase_after", n).apply()
+    }
+
+    fun updateAutofill(on: Boolean) {
+        autofillOn = on
+        prefs.edit().putBoolean("autofill_enabled", on).apply()
+    }
+
+    fun updateTotpLock(on: Boolean) {
+        totpLockOn = on
+        if (!on) totpUnlocked = false
+        prefs.edit().putBoolean("totp_lock", on).apply()
+    }
+
+    // ---------- brute-force defence: delays after wrong passwords, optional erase ----------
+
+    fun remainingLockSeconds(): Int {
+        // the delay is bound to THIS boot: elapsedRealtime() restarts near zero after a
+        // reboot, so an old delay_until would otherwise leave the user waiting for the whole
+        // uptime of the previous boot. After a reboot the wait is dropped, but the failure
+        // count stays, so erase-after-N still works.
+        if (prefs.getInt("delay_boot", -2) != bootCount()) return 0
+        val until = prefs.getLong("delay_until", 0L)
+        val rem = ((until - SystemClock.elapsedRealtime()) / 1000L).toInt()
+        return if (rem > 0) rem else 0
+    }
+
+    private fun wrongAttempt() {
+        val n = prefs.getInt("fails", 0) + 1
+        val e = prefs.edit().putInt("fails", n)
+        if (n >= 3) {
+            // 5 s, 10 s, 20 s, 40 s, then capped at 60 s
+            val delay = minOf(60_000L, 5000L shl (n - 3))
+            e.putLong("delay_until", SystemClock.elapsedRealtime() + delay)
+            e.putInt("delay_boot", bootCount())
+        }
+        e.apply()
+        val limit = eraseAfter
+        if (limit >= 1 && n >= limit) {
+            toast("Too many wrong attempts - erasing the vault as configured.")
+            eraseAll()
+        }
+    }
+
+    private fun attemptsCleared() {
+        prefs.edit().remove("fails").remove("delay_until").remove("delay_boot").apply()
+    }
+
+    // ---------- vault identity: detect a rolled-back / swapped vault file ----------
+    //
+    // The encrypted data is bound to the vault's random ID and a revision counter (see
+    // VaultStore). This prefs copy lives OUTSIDE the vault file, so restoring an older
+    // copy of vault.json (or a whole other vault) is detectable at the next unlock.
+
+    private fun rememberVaultIdentity() {
+        val vid = store.vaultId() ?: return
+        prefs.edit()
+            .putString("vault_vid", vid)
+            .putInt("vault_rev", store.revision())
+            .apply()
+    }
+
+    private fun vaultSwapDetected(): Boolean {
+        val vid = store.vaultId() ?: return false
+        val savedVid = prefs.getString("vault_vid", null) ?: return false
+        if (savedVid != vid) return true
+        return store.revision() < prefs.getInt("vault_rev", 0)
+    }
+
+    private fun warnAboutSwappedVault() {
+        // a vault file of unknown origin must not keep a biometric shortcut
+        try {
+            store.clearBio()
+            BioKeys.delete()
+        } catch (e: Exception) {
+            // ignore
+        }
+        bioOn = false
+        notice =
+            "WARNING: the vault file on disk is NOT the one this app wrote last.\n\n" +
+            "It may have been replaced by an older copy or by a different vault. If you did this " +
+            "on purpose (restoring a backup), everything is fine - biometric unlock was reset, " +
+            "and it is wise to change your master password now. If you did NOT do this, treat " +
+            "every password in the vault as compromised."
+        rememberVaultIdentity()
     }
 
     // ---------- create / unlock / lock ----------
@@ -136,6 +287,8 @@ class VaultController(private val activity: FragmentActivity) {
                 maxArgon = maximum
                 sessionSk = sk
                 markPasswordUnlock()
+                attemptsCleared()
+                rememberVaultIdentity()
                 entries = store.entries.toList()
                 route = Route.Kit(true)
             } catch (e: OutOfMemoryError) {
@@ -155,6 +308,11 @@ class VaultController(private val activity: FragmentActivity) {
 
     fun unlock(pw: String, typedKey: String = "") {
         if (busy) return
+        val wait = remainingLockSeconds()
+        if (wait > 0) {
+            errorMsg = "Too many wrong attempts. Wait $wait s and try again."
+            return
+        }
         val usesSk = store.usesSecretKey()
         var found: ByteArray? = null
         if (usesSk) {
@@ -180,10 +338,15 @@ class VaultController(private val activity: FragmentActivity) {
                         }
                     }
                     markPasswordUnlock()
+                    attemptsCleared()
                     entries = store.entries.toList()
+                    if (vaultSwapDetected()) warnAboutSwappedVault() else rememberVaultIdentity()
                     route = Route.Home
                 } else {
+                    wrongAttempt()
+                    val w = remainingLockSeconds()
                     errorMsg = if (usesSk) "Wrong master password or Secret Key." else "Wrong master password."
+                    if (w > 0) errorMsg = "Wrong master password. Locked for $w s - too many attempts."
                 }
             } catch (e: OutOfMemoryError) {
                 errorMsg = "Not enough free memory to open this vault (it uses Maximum mode). Close other apps and try again."
@@ -202,6 +365,10 @@ class VaultController(private val activity: FragmentActivity) {
         sessionSk = null
         entries = emptyList()
         errorMsg = null
+        gate = null
+        gateError = null
+        totpUnlocked = false
+        rememberVaultIdentity()
         if (store.fileExists()) route = Route.Locked
     }
 
@@ -242,6 +409,10 @@ class VaultController(private val activity: FragmentActivity) {
             errorMsg = "Please type your master password now - it's been a while, or your phone restarted."
             return
         }
+        if (vaultSwapDetected()) {
+            warnAboutSwappedVault()
+            return
+        }
         val iv = store.bioIv() ?: return
         val ct = store.bioBlob() ?: return
         val cipher = try {
@@ -265,6 +436,7 @@ class VaultController(private val activity: FragmentActivity) {
                     sessionSk = DeviceSecret.load(skFile)
                     entries = store.entries.toList()
                     errorMsg = null
+                    rememberVaultIdentity()
                     route = Route.Home
                 }
             } catch (e: Exception) {
@@ -312,7 +484,16 @@ class VaultController(private val activity: FragmentActivity) {
 
     fun saveEntry(e: Entry) {
         try {
-            store.upsert(e)
+            val old = find(e.id)
+            val stamped = if (!e.isNote && e.password.isNotBlank() &&
+                (old == null || e.password != old.password)
+            ) {
+                // the password changed (or is new): restart the "old password" clock
+                e.copy(pwUpdated = System.currentTimeMillis())
+            } else {
+                e
+            }
+            store.upsert(stamped)
             entries = store.entries.toList()
             route = Route.Detail(e.id)
         } catch (x: Exception) {
@@ -330,11 +511,109 @@ class VaultController(private val activity: FragmentActivity) {
         }
     }
 
+    fun restoreHistory(entryId: String, time: Long) {
+        try {
+            if (store.restoreHistory(entryId, time)) {
+                entries = store.entries.toList()
+                toast("Restored the previous version")
+            }
+        } catch (x: Exception) {
+            toast("Couldn't restore: ${x.message}")
+        }
+    }
+
+    fun clearHistory(entryId: String) {
+        try {
+            if (store.clearHistory(entryId)) {
+                entries = store.entries.toList()
+                toast("History cleared")
+            }
+        } catch (x: Exception) {
+            toast("Couldn't clear the history: ${x.message}")
+        }
+    }
+
+    // ---------- attachments ----------
+
+    /** Per-entry cap: a few dozen attachments would slow down every save and unlock. */
+    private val maxAttachmentTotal = 5_000_000
+    private val maxAttachmentFile = 2_000_000
+
+    fun addAttachment(entryId: String, uri: Uri) {
+        val e = find(entryId) ?: return
+        try {
+            val bytes = activity.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+            if (bytes.size > maxAttachmentFile) {
+                toast("File too large - attachments are limited to 2 MB each")
+                return
+            }
+            val totalNow = e.attachments.sumOf { it.size }
+            if (totalNow + bytes.size > maxAttachmentTotal) {
+                toast("Not enough room - attachments are limited to 5 MB per entry")
+                return
+            }
+            val name = queryDisplayName(uri) ?: uri.lastPathSegment ?: "file.bin"
+            val mime = activity.contentResolver.getType(uri) ?: "application/octet-stream"
+            val att = Attachment(
+                name = name.take(100),
+                mime = mime.take(100),
+                size = bytes.size,
+                data = Base64.encodeToString(bytes, Base64.NO_WRAP),
+            )
+            store.upsert(e.copy(attachments = e.attachments + att))
+            entries = store.entries.toList()
+            toast("Attached (${bytes.size / 1024} KB)")
+        } catch (x: Exception) {
+            toast("Couldn't attach the file")
+        }
+    }
+
+    fun removeAttachment(entryId: String, attId: String) {
+        val e = find(entryId) ?: return
+        try {
+            store.upsert(e.copy(attachments = e.attachments.filterNot { it.id == attId }))
+            entries = store.entries.toList()
+        } catch (x: Exception) {
+            toast("Couldn't remove the attachment")
+        }
+    }
+
+    fun openAttachment(entryId: String, attId: String) {
+        val e = find(entryId) ?: return
+        val att = e.attachments.firstOrNull { it.id == attId } ?: return
+        try {
+            val safeName = att.name.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+            val dir = File(activity.cacheDir, "attachments").apply { mkdirs() }
+            val f = File(dir, "${att.id}_$safeName")
+            f.writeBytes(Base64.decode(att.data, Base64.NO_WRAP))
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                activity, activity.packageName + ".files", f
+            )
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, att.mime.ifBlank { "application/octet-stream" })
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(intent)
+        } catch (x: Exception) {
+            toast("Couldn't open the attachment")
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        activity.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+        }
+    } catch (e: Exception) {
+        null
+    }
+
     fun back() {
         route = when (val r = route) {
             is Route.Edit -> if (r.id != null) Route.Detail(r.id) else Route.Home
             is Route.Detail -> Route.Home
             Route.Settings -> Route.Home
+            Route.Health -> Route.Home
             is Route.Kit -> Route.Settings
             else -> r
         }
@@ -342,9 +621,18 @@ class VaultController(private val activity: FragmentActivity) {
 
     // ---------- clipboard ----------
 
+    private var copiedText: String? = null
+
     private val clearClip = Runnable {
         try {
-            activity.getSystemService(ClipboardManager::class.java).clearPrimaryClip()
+            val cm = activity.getSystemService(ClipboardManager::class.java)
+            // clear only if the clipboard still holds what THIS app copied - never
+            // wipe something the user copied from another app in the meantime
+            val current = cm.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString()
+            if (current != null && current == copiedText) {
+                cm.clearPrimaryClip()
+            }
+            copiedText = null
         } catch (e: Exception) {
             // best effort
         }
@@ -357,6 +645,7 @@ class VaultController(private val activity: FragmentActivity) {
             putBoolean("android.content.extra.IS_SENSITIVE", true)
         }
         cm.setPrimaryClip(clip)
+        copiedText = text
         handler.removeCallbacks(clearClip)
         handler.postDelayed(clearClip, 30_000)
         if (Build.VERSION.SDK_INT < 33) toast("Copied - clears in 30 seconds")
@@ -370,24 +659,153 @@ class VaultController(private val activity: FragmentActivity) {
         secretKeyText()?.let { copy("Secret Key", it) }
     }
 
-    fun startKitExport() = kitHook("ironvault-emergency-kit.txt")
+    /** Kit files are ALWAYS encrypted with a separate passphrase - never plain text. */
+    private var pendingKitPass: CharArray? = null
+
+    fun startKitExport(kitPass: CharArray) {
+        pendingKitPass = kitPass
+        kitHook("ironvault-emergency-kit.encrypted.txt")
+    }
 
     fun finishKit(uri: Uri?) {
         suppressLock = false
-        if (uri == null) return
+        val pass = pendingKitPass
+        pendingKitPass = null
+        if (uri == null || pass == null) return
         val key = secretKeyText() ?: return
-        val text = "IRONVAULT EMERGENCY KIT\n\n" +
-            "Secret Key: $key\n\n" +
-            "You need this Secret Key AND your master password to open an IronVault backup on a new phone.\n" +
-            "Keep this somewhere safe and SEPARATE from your vault backups (print it, or store it in a different password manager).\n" +
-            "Never share it. Delete this file from your phone once it is stored safely.\n"
         try {
-            activity.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
-            toast("Saved. Move it somewhere safe, then delete it from this phone.")
+            val content = KitCrypto.seal(key, pass)
+            activity.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(content.toByteArray()) }
+            toast("Encrypted kit saved - safe to sync, but keep the passphrase safe")
         } catch (e: Exception) {
             toast("Couldn't save the file")
         }
     }
+
+    // ---------- master-password gate for sensitive actions ----------
+
+    /** Opens the gate for a sensitive action. The UI shows a "type your master password" dialog. */
+    fun requestGate(action: GateAction) {
+        gateError = null
+        gate = action
+    }
+
+    fun cancelGate() {
+        gate = null
+        gateError = null
+    }
+
+    /** Called by the gate dialog. Runs the action when the CURRENT master password checks out. */
+    fun submitGate(pw: String) {
+        val action = gate ?: return
+        if (busy) return
+        val wait = remainingLockSeconds()
+        if (wait > 0) {
+            gateError = "Too many wrong attempts. Wait $wait s and try again."
+            return
+        }
+        if (!store.isUnlocked() || sessionSk == null) {
+            // the vault locked itself meanwhile - the user has to unlock again
+            gate = null
+            gateError = null
+            route = if (store.fileExists()) Route.Locked else Route.Setup
+            return
+        }
+        busy = true
+        scope.launch {
+            val chars = pw.toCharArray()
+            try {
+                val ok = withContext(Dispatchers.Default) { store.verifyPassword(chars, sessionSk) }
+                if (ok) {
+                    attemptsCleared()
+                    gate = null
+                    gateError = null
+                    runGated(action)
+                } else {
+                    wrongAttempt()
+                    val w = remainingLockSeconds()
+                    gateError = "Wrong master password." + if (w > 0) " Locked for $w s." else ""
+                }
+            } catch (e: Exception) {
+                gateError = "Couldn't verify the password - lock and unlock the vault, then try again."
+            } finally {
+                chars.fill('\u0000')
+                busy = false
+            }
+        }
+    }
+
+    private fun runGated(action: GateAction) {
+        when (action) {
+            GateAction.CHANGE_PASSWORD -> gateAfterChangePassword = true
+            GateAction.EXPORT_BACKUP -> startExport()
+            GateAction.SHOW_KIT -> {
+                route = Route.Kit(false)
+            }
+            GateAction.DISABLE_BIO -> disableBio()
+            GateAction.ERASE_ALL -> eraseAll()
+            GateAction.IMPORT_BACKUP -> importHook()
+            GateAction.TOTP_REVEAL -> totpUnlocked = true
+        }
+    }
+
+    /** Set when the change-password dialog may open (after the gate verified the current password). */
+    var gateAfterChangePassword by mutableStateOf(false)
+        private set
+
+    fun clearChangePasswordApproval() {
+        gateAfterChangePassword = false
+    }
+
+    // ---------- inactivity timeout ----------
+
+    private var lastInteraction = 0L
+
+    fun onUserInteraction() {
+        lastInteraction = SystemClock.elapsedRealtime()
+    }
+
+    /** Called every ~15 s and on resume; locks the vault after N minutes of no touching. */
+    fun checkInactivity() {
+        if (!store.isUnlocked()) return
+        if (suppressLock) return
+        if (inactivityMin <= 0) return
+        if (lastInteraction == 0L) return
+        val idle = SystemClock.elapsedRealtime() - lastInteraction
+        if (idle >= inactivityMin * 60_000L) {
+            lock()
+            toast("Locked after $inactivityMin min of inactivity")
+        }
+    }
+
+    private val inactivityTicker = object : Runnable {
+        override fun run() {
+            checkInactivity()
+            handler.postDelayed(this, 15_000)
+        }
+    }
+
+    init {
+        // decrypted attachment copies are short-lived: wipe whatever an earlier session left
+        // behind. Deliberately NOT cleared on lock() - the app locks when going to the
+        // background, which would delete a file an external viewer is about to open.
+        clearAttachmentCache()
+        lastInteraction = SystemClock.elapsedRealtime()
+        store.afterSave = { rememberVaultIdentity() }
+        handler.postDelayed(inactivityTicker, 15_000)
+    }
+
+    private fun clearAttachmentCache() {
+        try {
+            File(activity.cacheDir, "attachments").deleteRecursively()
+        } catch (e: Exception) {
+            // best effort
+        }
+    }
+
+    // ---------- password health ----------
+
+    fun healthIssues(): List<HealthCheck.Issue> = HealthCheck.check(entries, System.currentTimeMillis())
 
     // ---------- settings ----------
 
@@ -419,6 +837,7 @@ class VaultController(private val activity: FragmentActivity) {
                 }
                 bioOn = false
                 markPasswordUnlock()
+                rememberVaultIdentity()
                 notice = "Your master password was changed and your vault's encryption key was ROTATED " +
                     "(a brand-new key now protects everything).\n\n" +
                     "- Biometric unlock was switched off because it was tied to the old key. Turn it back on in Settings.\n" +
@@ -452,6 +871,7 @@ class VaultController(private val activity: FragmentActivity) {
                 if (ok) {
                     maxArgon = maximum
                     markPasswordUnlock()
+                    rememberVaultIdentity()
                     toast(if (maximum) "Maximum protection is on" else "Standard protection is on")
                     done(null)
                 } else {
@@ -492,6 +912,13 @@ class VaultController(private val activity: FragmentActivity) {
         pwDays = 7
         maxArgon = false
         privateKeyboard = true
+        inactivityMin = 5
+        eraseAfter = 0
+        autofillOn = false
+        totpLockOn = false
+        totpUnlocked = false
+        gate = null
+        gateError = null
         errorMsg = null
         route = Route.Setup
     }
@@ -510,6 +937,12 @@ class VaultController(private val activity: FragmentActivity) {
         }
     }
 
+    /** Import is only offered with an explicit "this replaces your vault" confirmation + password. */
+    fun startImport() {
+        if (store.fileExists()) requestGate(GateAction.IMPORT_BACKUP)
+        else importHook()
+    }
+
     fun finishImport(uri: Uri?) {
         suppressLock = false
         if (uri == null) return
@@ -521,7 +954,9 @@ class VaultController(private val activity: FragmentActivity) {
             skEnabled = store.usesSecretKey()
             maxArgon = store.isMaximum()
             skOnDevice = DeviceSecret.load(skFile) != null
+            totpUnlocked = false
             errorMsg = null
+            rememberVaultIdentity()
             route = Route.Locked
             toast(
                 if (skEnabled) "Backup restored. Enter its master password and Secret Key."
@@ -530,5 +965,14 @@ class VaultController(private val activity: FragmentActivity) {
         } catch (e: Exception) {
             errorMsg = "That file isn't a valid IronVault backup."
         }
+    }
+
+    // ---------- hardware-backed key reporting ----------
+
+    /** Null = unknown. Used by Settings to warn when keys are NOT in secure hardware. */
+    fun hardwareStatus(): Pair<Boolean?, Boolean?> = try {
+        Pair(BioKeys.hardwareBacked(), DeviceSecret.hardwareBacked())
+    } catch (e: Exception) {
+        Pair(null, null)
     }
 }

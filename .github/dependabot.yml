@@ -1,0 +1,17 @@
+version: 2
+updates:
+  - package-ecosystem: gradle
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  # native core: Rust crates (argon2, aes-gcm, uniffi, ...) with a committed Cargo.lock
+  - package-ecosystem: cargo
+    directory: "/native/ironvault-core"
+    schedule:
+      interval: weekly

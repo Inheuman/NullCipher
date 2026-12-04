@@ -4,3 +4,6 @@ build/
 .gradle/
 local.properties
 .idea/
+
+# rust core build artifacts (bindings/ and vectors/ ARE committed)
+native/ironvault-core/target/

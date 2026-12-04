@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">IronVault</string>
+    <string name="autofill_service_label">IronVault - fill logins</string>
 </resources>

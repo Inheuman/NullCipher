@@ -28,7 +28,7 @@ class MainActivity : FragmentActivity() {
     ) { uri -> c.finishImport(uri) }
 
     private val kitLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
+        ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri -> c.finishKit(uri) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -83,9 +83,21 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    // The vault locks the moment you leave the app.
+    // Every touch / key press counts as activity for the inactivity timeout.
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (::c.isInitialized) c.onUserInteraction()
+    }
+
+    // The vault locks the moment you leave the app, and after the configured
+    // number of minutes without any interaction.
     override fun onStop() {
         super.onStop()
         if (::c.isInitialized && !c.suppressLock) c.lock()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::c.isInitialized) c.checkInactivity()
     }
 }

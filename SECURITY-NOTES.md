@@ -1,0 +1,324 @@
+# SECURITY-NOTES — version 1.6
+
+This document maps every finding from the security review to what was implemented, and states
+the remaining limits honestly. File references are relative to `app/src/main/java/com/ironvault/app/`.
+
+## Version 1.6 addendum (second review round)
+
+### 1.6.1 Autofill now matches entries to the app / web site asking
+`AutofillMatch.kt` (new), `AutofillParser.kt`, `VaultAutofillService.kt`, `AutofillActivities.kt`.
+
+The 1.5 autofill could offer ANY entry to ANY app or page — a fake login page could have
+received a bank password. Fixed with a strict matching rule:
+
+- The service (which never holds plaintext and cannot see entries while locked) no longer
+  decides anything; it only forwards WHO is asking: the requesting app's package and, for
+  browsers on Android 14+, the web domain (`FillContext.getWebDomain()`, looked up
+  defensively). On older Android versions, a URL-bar text node is trusted ONLY for a fixed
+  list of known browser packages — a random app cannot claim to be a web page.
+- `AutofillAuthActivity`, after you unlock, offers ONLY entries where
+  `AutofillMatch.entryMatches(entry, webDomain, appPackage)` is true:
+  - **Browser context** (web domain known): the entry's Website field must resolve to the SAME
+    registrable domain (`accounts.example.com` matches `example.com`, including multi-part
+    suffixes like `co.uk`; `badguy-mybank.com` does not match `mybank.example.com`).
+  - **App context** (no web domain): the entry's Website field must be an explicit
+    `androidapp://com.example.app` link naming that exact package.
+  - Entries without a Website field are never offered. If nothing matches, NOTHING is filled
+    and the activity explains why instead of failing silently.
+- The match is re-checked in the activity after unlock, so a locked (and potentially
+  manipulated) service can never introduce a wrong offer.
+- `AutofillSaveActivity` prefills the Website field with `https://<domain>` or
+  `androidapp://<package>` so newly saved logins are matchable.
+- Covered by `AutofillMatchTest` (16 cases: cross-domain, look-alike domains, multi-part TLDs,
+  app links, refusal rules).
+
+**Test on a real phone.** This sandbox has no device. Two things need interactive verification:
+(a) browser autofill on Android < 14 (the URL-bar fallback path), and (b) the save flow —
+Android restricts starting activities from a background service, so `onSaveRequest` first tries
+a direct start and, if the system refuses, falls back to a high-priority notification the user
+taps; if notifications are disabled it reports `onFailure`. Verify both paths before relying
+on the save feature.
+
+### 1.6.2 Reboot-safe wrong-password delay
+`VaultController.kt` (`remainingLockSeconds`, `wrongAttempt`, `attemptsCleared`).
+
+`elapsedRealtime()` restarts near zero after a reboot, but the saved `delay_until` did not —
+an unlucky reboot could leave the user waiting for the whole uptime of the previous boot. The
+delay is now stored together with the boot counter (`delay_boot`); `remainingLockSeconds()`
+returns 0 when the boot counter differs. After a reboot the WAIT is dropped, but the FAILURE
+COUNT stays, so erase-after-N still works.
+
+### 1.6.3 Decrypted attachment copies are cleaned up
+`VaultController.kt` (`clearAttachmentCache`, called in `init`).
+
+"Open attachment" writes a decrypted temp file into the app-private cache; these copies were
+never deleted. They are now wiped when the controller is created (i.e. when the process starts
+or an activity using it is opened). It is deliberately NOT wiped on `lock()` — the app locks
+when it goes to the background, which would delete a file an external viewer is about to read.
+
+### 1.6.4 Kit passphrase minimum raised to 14 characters
+`App.kt` (`KitScreen` save dialog). The kit file is meant to be synced to the cloud, so its
+passphrase is its only protection; 8 characters was too short for that job.
+
+### 1.6.5 Smaller fixes
+- **Clear history** (`VaultStore.clearHistory`, `VaultController.clearHistory`, button on the
+  entry detail page with a confirm dialog): deletes all stored previous versions of an entry —
+  including their old passwords and TOTP secrets — without snapshotting the current one.
+- **Attachment size cap**: per entry, total attachments are limited to 5 MB (and 2 MB per
+  file), so a few dozen attachments can't slow down every save and unlock.
+- **Rollback tracking is kept in sync on every save**: `VaultStore.afterSave` updates the
+  app's private vid+rev bookkeeping immediately, not just at lock/unlock.
+
+### 1.6.6 Repository hygiene
+- GitHub Actions are pinned to commit SHAs (latest of the same major version):
+  `actions/checkout@11d5960…` (v4.4.0), `actions/setup-java@cf277c60…` (v4.9.1),
+  `gradle/actions/setup-gradle@748248dd…` (v4.4.4), `actions/upload-artifact@ea165f8d…` (v4.6.2),
+  `github/codeql-action@915412ff…` (v4.39.5). Dependabot (`weekly`, `gradle` +
+  `github-actions`) keeps them and the library versions current; it updates SHAs together with
+  the version comment.
+- New `codeql.yml` workflow: java-kotlin analysis on pushes/PRs and weekly.
+- Libraries bumped (late-2024 releases): Compose BOM 2024.12.01, core-ktx 1.15.0,
+  CameraX 1.4.1, BouncyCastle 1.79. AGP 8.7.3 / Kotlin 2.0.21 were already current.
+  **These bumps are not compile-verified in this sandbox** — CI's build is the first check.
+- **Gradle dependency verification** could NOT be generated here (needs a full Gradle+SDK
+  environment). To enable it, run once with network access:
+  `gradle --write-verification-metadata sha256 help` (or `gradle/gradle/verification-metadata.xml`
+  via the dependency-verification plugin), review the generated
+  `gradle/verification-metadata.xml`, commit it, and add `org.gradle.dependency.verification=strict`
+  to `gradle.properties`.
+- **CodeQL/lint**: CodeQL is wired up; Android lint is not added as a CI gate yet
+  (`gradle lint` can be added to the test job when the team is ready for its findings).
+
+## A. Real holes that were fixed
+
+### 1. Sensitive actions now require the current master password
+`VaultController.kt` (`GateAction`, `requestGate`, `submitGate`) + `App.kt` (`PasswordGateDialog`).
+
+These operations verify the CURRENT master password via `VaultStore.verifyPassword` before they
+run, exactly like "Maximum protection" always did:
+
+- Change master password / enable the Secret Key (`CHANGE_PASSWORD`)
+- Export an encrypted backup (`EXPORT_BACKUP`)
+- View the Secret Key / open the emergency kit (`SHOW_KIT`)
+- Turn off biometric unlock (`DISABLE_BIO`)
+- Restore a backup (import) (`IMPORT_BACKUP`)
+- Erase everything (`ERASE_ALL`)
+- Reveal/copy authenticator codes when the TOTP lock is on (`TOTP_REVEAL`)
+
+A wrong password in the gate counts as a wrong vault attempt (same delays, same optional erase).
+The gate verifies against the vault's actual key-wrap blob, not a stored hash.
+
+### 2. The emergency kit is never written as plain text any more
+`KitCrypto.kt`, `VaultController.kt` (`startKitExport` / `finishKit`), `App.kt` (`KitScreen`).
+
+The old "Save as file" button (plain-text `.txt` with the Secret Key) is gone. The kit file is
+now AES-256-GCM encrypted with a SEPARATE kit passphrase (Argon2id, 64 MiB / 3 passes), so it is
+safe to sync to Google Drive or Dropbox. Format (JSON): `{"fmt":"ironvault-kit","v":1,"salt","m","t","p","ct"}`
+where `ct` = 12-byte nonce + ciphertext + tag, plaintext = the human-readable kit text.
+The on-screen view and 30-second clipboard copy remain the primary ways to store the key.
+
+### 3. The "every N days" check uses the elapsed-time clock
+`VaultController.kt` (`markPasswordUnlock`, `bioAllowed`).
+
+The biometric window is now measured with `SystemClock.elapsedRealtime()` plus the boot counter.
+Setting the wall clock back or forward cannot stretch the window any more. `elapsedRealtime()`
+resets on reboot and the boot counter invalidates the window on reboot, so the combination is safe.
+
+### 4. Real password strength check
+`PasswordStrength.kt` (offline, no dependencies).
+
+A compact zxcvbn-style estimator: ~500-entry common-password list, ~900-word English dictionary,
+l33t-speak normalisation (symbols + digits between letters, e.g. `dr4g0n` → `dragon`), and
+pattern penalties for keyboard runs, alphabet/digit sequences, repeats, repeated blocks and
+word+year tails. Master passwords must be at least 12 characters AND reach score 3 (~10^8
+guesses); `Password1234!`, `P@ssw0rd123`, `qwerty...`, `dragon1987`-style passwords are all
+rejected with a reason shown to the user. A live strength label is shown while typing on the
+setup screen and in the change-password dialog.
+
+Honest limits: this is NOT real zxcvbn; the dictionaries are much smaller, so some weak but
+unusual passwords can slip through and some strong ones can be flagged. It is a pragmatic
+offline filter, not a guarantee.
+
+### 5. Inactivity timeout
+`VaultController.kt` (`onUserInteraction`, `checkInactivity`, ticker) + `MainActivity.kt`
+(`onUserInteraction`).
+
+Optional setting: Off / 1 / 5 / 15 minutes (default 5). Every touch or key press in the app
+refreshes the timer; a 15-second ticker (and `onResume`) locks the vault when the time is
+exceeded — you no longer have to leave the app for it to lock. Leaving the app still locks
+immediately as before. System file pickers suspend the check while open.
+
+### 6. Delays after wrong passwords, optional erase-after-N
+`VaultController.kt` (`wrongAttempt`, `remainingLockSeconds`), `App.kt` (`LockedScreen` countdown).
+
+After 3 consecutive failures the app enforces a growing wait (5 s, 10 s, 20 s, 40 s, then capped
+at 60 s) before the next attempt is accepted — enforced with `elapsedRealtime`, so rebooting
+does not skip it, and the counter survives the app being killed (it lives in prefs). An optional
+setting erases the whole vault after 5 or 10 failures (default: never). The unlock button is
+disabled and shows a live countdown while a wait is active.
+
+### 7. Backup import confirms replacement
+`VaultController.kt` (`startImport`), `App.kt` (`PasswordGateDialog`, `IMPORT_BACKUP` text).
+
+Restoring a backup when a vault exists first shows the password gate with a red warning:
+"This will REPLACE the vault currently on this device — its entries, its Secret Key and its
+settings." On a fresh install (no vault) it goes straight to the picker.
+
+### 8. Clipboard is cleared only if it still holds what was copied
+`VaultController.kt` (`copy`, `clearClip`).
+
+Before `clearPrimaryClip()` the app compares the current primary clip against the text it
+copied; if the user copied something else in the meantime (from any app), that content is left
+alone. Passwords revealed on the detail screen still auto-hide after 15 seconds.
+
+### 9. Passwords as Kotlin Strings
+Not fully fixable in Kotlin/Compose (UI state is String-based), so the practical mitigations
+stay and were kept tight: revealed passwords hide after 15 s; clipboard copies are marked
+sensitive and cleared after 30 s (only if untouched); crypto code keeps passwords as
+`CharArray` and wipes them (`createVault`, `unlock`, `changePassword`, `changeStrength`,
+`verifyPassword`); the Secret Key lives in a `ByteArray` that is zeroed on lock.
+
+## B. Hardening
+
+### 10. `setUnlockedDeviceRequired(true)`
+`BioKeys.kt` and `DeviceSecret.kt`. Both Keystore keys (biometric wrap key and Secret Key wrap
+key) refuse to work while the device is locked (e.g. right after boot, before first unlock).
+
+### 11. Hardware-backed check with a Settings warning
+`BioKeys.hardwareBacked()` / `DeviceSecret.hardwareBacked()` (via `SecretKeyFactory` +
+`KeyInfo.isInsideSecureHardware`), shown in `App.kt` `SettingsScreen`. When a key is reported as
+NOT inside secure hardware, Settings shows a red warning recommending a longer master password.
+`null` (unknown / key not created yet) shows nothing rather than a false alarm.
+
+### 12. Data is bound to the vault ID + revision counter
+`VaultStore.kt` (`aadDataV3`, `aadWrapV3`, `wrapAad`, `ensureVaultId`, `save`, `loadData`).
+
+- Every vault has a random 16-byte `vid` in the header. From this version, the encrypted data
+  blob is sealed with the context `ironvault:v3:data:<vid>:<rev>` and the key wrap with
+  `ironvault:v3:wrap:<m>:<t>:<p>:sk:<vid>`, where `rev` is a counter incremented on every save.
+- A data blob can therefore not be transplanted from another vault, nor rolled back to an older
+  revision without also rewriting the header — both fail the GCM integrity check.
+- The app ALSO remembers `vid` + `rev` in its (private) preferences, outside the vault file. If
+  the file on disk is a different vault or an older revision at unlock time, the app warns loudly
+  and resets biometric unlock (`vaultSwapDetected` / `warnAboutSwappedVault`).
+- Old vaults keep opening with their legacy contexts; they are upgraded lazily: the next save
+  moves the data blob to the v3 binding, and a password/strength change moves the wrap too.
+
+### 13. Backup import replacement warning
+See item 7.
+
+## C. Features
+
+### 14. Offline password health check
+`HealthCheck.kt` + `App.kt` `HealthScreen` (Settings > Password health). Finds:
+- **Reused**: the same non-blank password on two or more entries.
+- **Weak**: passwords the offline strength meter scores very low.
+- **Stale**: passwords unchanged for over a year (entries record `pwUpdated` from now on;
+  entries created by older versions have no date and are not flagged).
+Everything runs on the device; nothing leaves the phone.
+
+### 15. Android Autofill (opt-in) — passkeys NOT supported
+`VaultAutofillService.kt`, `AutofillParser.kt`, `AutofillActivities.kt`, `res/xml/autofill_service_config.xml`.
+
+- The service is declared in the manifest but inert until the user switches it on in Settings
+  AND selects IronVault as the system autofill service (a button deep-links there).
+- The service only detects text fields with explicit username/email/password hints or ids in
+  OTHER apps (never our own), and because the vault is always locked while another app is on
+  screen (lock-on-leave), filling always routes through `AutofillAuthActivity`: you unlock with
+  master password or biometrics, then the real values are handed to the system. The service
+  itself never sees plaintext.
+- `onSaveRequest` offers to store credentials typed in another app via `AutofillSaveActivity`
+  (unlock first, confirm the fields, then it is encrypted into the vault).
+- Our own windows keep `IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS`, so other autofill
+  services still cannot read our fields.
+- **Passkeys (WebAuthn/FIDO2) are NOT implemented.** Real passkey support needs the Credential
+  Manager API, CTAP transport handling and a WebAuthn implementation; shipping a half-working
+  version of that without on-device testing would be worse than not shipping it. Storage of
+  recovery codes as secure notes works today.
+
+### 16. Secure notes
+`Models.kt` (`Entry.KIND_NOTE`), `App.kt` (`EditScreen` type toggle, `DetailScreen` note view).
+A note entry stores only a title and encrypted text — no username/password/TOTP fields. The
+entry type can be switched while editing; converting a login to a note keeps the old version in
+history.
+
+### 17. File attachments
+`Models.kt` (`Attachment`), `VaultController.kt` (`addAttachment`, `openAttachment`,
+`removeAttachment`), `App.kt` (`DetailScreen`), `res/xml/file_paths.xml` + manifest provider.
+Attachments (any file type, max 2 MB each) are stored Base64-INSIDE the encrypted vault blob —
+no separate plaintext file on disk. "Open" writes a temp file in the app-private cache and
+hands it to a viewer via FileProvider (read-only grant). History snapshots deliberately do not
+store attachment contents (size limits); the live entry keeps them.
+
+### 18. Entry history (undo bad edits)
+`Models.kt` (`HistoryItem`), `VaultStore.kt` (`upsert` snapshots the previous version, capped at
+10 per entry; `restoreHistory`), `App.kt` (`DetailScreen` history list with Restore).
+Every save of an existing entry keeps the previous version. Restoring an old version stores the
+current one in history too, so a restore is itself undoable. History is part of the encrypted
+vault file.
+
+### 19. Separate lock for TOTP codes
+`App.kt` (`EntryRow`, `DetailScreen`, `SettingsScreen`), `VaultController.kt` (`totpLockOn`,
+`totpUnlocked`, `GateAction.TOTP_REVEAL`).
+Optional setting (default off). When on, authenticator codes are hidden everywhere (home list
+shows "Locked") and revealing/copying them for the current unlock session requires the master
+password. The session flag resets on lock, erase and import. One stolen unlocked vault no longer
+means passwords and 2FA together.
+
+## D. Known remaining limits
+
+- **Kotlin Strings** hold passwords while shown/edited (see A9). A CharArray-based UI would be
+  needed to do better.
+- **The strength meter** is a lite estimator (see A4).
+- **Autofill** widens attack surface (as the review noted); it is opt-in, matches by
+  app/web-domain only (see 1.6.1), and its dataset presentation is deliberately minimal.
+  Still not implemented: passkeys (WebAuthn/FIDO2) — see item 15.
+- **Rollback detection (B12) is partly honest, as the review pointed out.** The encryption
+  catches a transplanted data blob and a data blob that doesn't match the header's revision,
+  but a WHOLE older file (header + data rolled back together) is internally consistent and is
+  only caught by the app's private vid+rev copy in preferences. That copy is now updated on
+  every save (1.6.5), not just at lock/unlock, and clearing prefs or replacing both the file
+  AND prefs requires privileges (root / backup restore) that already defeat bigger controls.
+  Cryptographic rollback detection would need a device-bound MAC of (vid, rev) outside the
+  file — a candidate for a future version.
+- **Autofill save flow on real devices** needs interactive verification (background-activity
+  restrictions; notification fallback) — see 1.6.1.
+- **Attachments** are limited to 2 MB each and 5 MB per entry to keep the vault file and
+  unlock fast.
+- The unit-test suite (118 tests) runs on the JVM; the Android-only layers (Compose UI,
+  Keystore, autofill service) are exercised by CI's build but need a real device for
+  interactive verification.
+
+## E. Native Rust core (new in this round — built, tested, not yet wired into the app)
+
+`native/ironvault-core/` is the crypto layer ported to Rust and exposed through UniFFI,
+following the 1Password/Bitwarden/Signal model (native core, platform UI). It exists so the
+secret-handling hot path can move out of the JVM heap: the vault key (DEK), the KEK and the
+decrypted entry list live in native memory and are zeroized on `lock()` and on drop; the
+master password crosses the FFI once per unlock and is zeroized right after the KDF. The
+primitives are RustCrypto `argon2` / `aes-gcm` / `hmac`+`sha1`+`sha2` / `zeroize`, pinned to
+the widely-audited `digest 0.10` family, with `Cargo.lock` committed, Dependabot on it and
+`cargo audit` in CI.
+
+What makes it safe to build on is the equivalence harness:
+
+- **Kotlin → Rust**: `vectors/golden.json` is generated from THIS app's code
+  (`vectors/gen/run.sh`). The Rust tests must reproduce every value — Argon2id outputs, the
+  HMAC Secret-Key mix, fixed-nonce AES-GCM ciphertexts, full vault files (open / verify /
+  tamper / key rotation / re-wrap), kit files, RFC 6238 codes, base32, otpauth URIs and every
+  autofill rule.
+- **Rust → Kotlin**: `vectors/rust_sealed.json` is sealed by the Rust core with a test-only
+  deterministic DRBG. `cargo test` reproduces those bytes byte-for-byte on every commit, and
+  the app's `GoldenVectorTest` opens the file with the app's own classes and keeps writing on
+  top of it (the revision counter continues across the language boundary).
+- **FFI**: the generated Kotlin bindings are compiled and driven against the real
+  `libironvault_core.so` on the host JVM (`tools/run_bindings_smoke.sh`, 22 checks).
+- 16 cargo tests + 11 golden-vector JVM tests; `cargo fmt` / `clippy -D warnings` /
+  `cargo test --locked` run in CI as a separate job before any APK is built.
+
+The app does not call the core yet — the Kotlin classes remain the implementation until the
+switchover plan in `native/ironvault-core/docs/ANDROID_INTEGRATION.md` is carried out step by
+step (leaf features first: TOTP, autofill matching, kit; then the envelope; then moving
+bulk secret reads off the JVM). While both implementations exist, the golden vectors are the
+contract: any change that makes either side fail them is a compatibility break and does not
+ship.

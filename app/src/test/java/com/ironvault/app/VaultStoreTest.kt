@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -304,5 +305,97 @@ class VaultStoreTest {
         j.remove("bioV")
         f.writeText(j.toString())
         assertNull(VaultStore(f).bioAadForUnwrap())
+    }
+
+    // ---- v3 binding: vault id + revision counter ----
+
+    @Test
+    fun newVaultsBindDataAndWrapToTheVaultId() {
+        val f = newFile()
+        vaultWithOneEntry(f)
+        val j = JSONObject(f.readText())
+        assertTrue("every vault has an id", j.getString("vid").isNotEmpty())
+        assertEquals(3, j.getInt("wv"))
+        assertEquals(3, j.getInt("dv"))
+        assertTrue("revision counted", j.getInt("rev") >= 1)
+    }
+
+    @Test
+    fun aDataBlobFromAnotherVaultCannotBeTransplanted() {
+        val fA = newFile()
+        val fB = File(tmp.root, "other.json")
+        val a = vaultWithOneEntry(fA)
+        a.upsert(Entry(id = "2", title = "OnlyInA", password = "pa55"))
+        vaultWithOneEntry(fB) // same password/Secret Key, different vault id
+
+        val jA = JSONObject(fA.readText())
+        val jB = JSONObject(fB.readText())
+        jB.put("data", jA.getString("data"))
+        fB.writeText(jB.toString())
+
+        val reopened = VaultStore(fB)
+        assertFalse("transplanted data must fail the GCM check", reopened.unlock(pw, sk))
+    }
+
+    @Test
+    fun aRolledBackDataBlobCannotBeSwappedIn() {
+        val f = newFile()
+        val s = vaultWithOneEntry(f)
+        val snap1 = JSONObject(f.readText())
+        val data1 = snap1.getString("data")
+        val rev1 = snap1.getInt("rev")
+        s.upsert(Entry(id = "2", title = "Second", password = "pa55")) // file is now rev+1
+        assertTrue(JSONObject(f.readText()).getInt("rev") > rev1)
+
+        // attacker puts the older encrypted data back (e.g. from an earlier stolen copy)
+        // but the header still says the new rev: the GCM context (which includes the rev) breaks
+        val j = JSONObject(f.readText())
+        j.put("data", data1)
+        f.writeText(j.toString())
+        assertFalse("data sealed with rev N must not open under rev N+1", VaultStore(f).unlock(pw, sk))
+
+        // rolling the header rev back too would let the old data open - which is why the app
+        // ALSO remembers vid+rev outside the file (prefs) and warns on mismatch
+        j.put("rev", rev1)
+        f.writeText(j.toString())
+        val rolled = VaultStore(f)
+        assertTrue(rolled.unlock(pw, sk))
+        assertEquals("rev N kept the old entry list", listOf("Mail"), rolled.entries.map { it.title })
+    }
+
+    @Test
+    fun verifyPasswordAcceptsTheRightOneAndRejectsTheWrong() {
+        val s = vaultWithOneEntry(newFile())
+        assertTrue(s.verifyPassword(pw, sk))
+        assertFalse(s.verifyPassword("nope not it".toCharArray(), sk))
+        assertFalse("secret key is required", s.verifyPassword(pw, null))
+    }
+
+    @Test
+    fun theWrapOfANewVaultIsBoundToItsVaultId() {
+        val a = vaultWithOneEntry(newFile())
+        val b = vaultWithOneEntry(File(tmp.root, "b.json"))
+        assertNotEquals(a.vaultId(), b.vaultId())
+        // swapping one vault's wrap into the other file must fail even with the same password
+        val jA = JSONObject(File(tmp.root, "vault.json").readText())
+        val fB = File(tmp.root, "b.json")
+        val jB = JSONObject(fB.readText())
+        jB.put("wrap", jA.getString("wrap")).put("salt", jA.getString("salt"))
+        fB.writeText(jB.toString())
+        assertFalse(VaultStore(fB).unlock(pw, sk))
+    }
+
+    @Test
+    fun legacyVaultsUpgradeTheirDataBindingOnTheNextSave() {
+        val f = newFile()
+        writeLegacyVault(f)
+        val s = VaultStore(f)
+        assertTrue(s.unlock(pw, null)) // opens with the legacy context
+        s.upsert(Entry(id = "2", title = "New", password = "pa55")) // writes with the v3 binding
+
+        val again = VaultStore(f)
+        assertEquals(3, JSONObject(f.readText()).getInt("dv"))
+        assertTrue(again.unlock(pw, null))
+        assertEquals(listOf("Old", "New"), again.entries.map { it.title })
     }
 }

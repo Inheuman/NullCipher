@@ -20,6 +20,10 @@ import java.security.GeneralSecurityException
  *  - Only ciphertext is ever written to disk.
  */
 class VaultStore(private val file: File) {
+
+    /** How many previous versions are kept per entry (for the undo/history feature). */
+    val historyPerEntry = 10
+
     private var header: JSONObject? = null
     private var dek: ByteArray? = null
 
@@ -46,12 +50,45 @@ class VaultStore(private val file: File) {
     private fun b64(b: ByteArray): String = java.util.Base64.getEncoder().encodeToString(b)
     private fun b64d(s: String): ByteArray = java.util.Base64.getDecoder().decode(s)
 
-    private val aadData = "ironvault:v1:data".toByteArray()
+    private val aadDataLegacy = "ironvault:v1:data".toByteArray()
     private val aadBioPrefix = "ironvault:v2:bio:".toByteArray()
 
-    private fun aadWrap(m: Int, t: Int, p: Int, sk: Boolean): ByteArray =
+    // Version-3 contexts bind the encrypted data to this vault's ID and a revision counter,
+    // so a data blob (or a whole older file) can't be swapped in from somewhere else.
+    private fun aadDataV3(vid: String, rev: Int): ByteArray =
+        "ironvault:v3:data:$vid:$rev".toByteArray()
+
+    private fun aadWrapV3(m: Int, t: Int, p: Int, vid: String): ByteArray =
+        "ironvault:v3:wrap:$m:$t:$p:sk:$vid".toByteArray()
+
+    private fun aadWrapLegacy(m: Int, t: Int, p: Int, sk: Boolean): ByteArray =
         if (sk) "ironvault:v2:wrap:$m:$t:$p:sk".toByteArray()
         else "ironvault:v1:wrap:$m:$t:$p".toByteArray()
+
+    /** Which wrap context to use for THIS header's key-wrap blob. */
+    private fun wrapAad(h: JSONObject, m: Int, t: Int, p: Int, sk: Boolean): ByteArray =
+        if (h.optInt("wv", 1) >= 3) aadWrapV3(m, t, p, vaultIdOrEmpty(h))
+        else aadWrapLegacy(m, t, p, sk)
+
+    private fun vaultIdOrEmpty(h: JSONObject): String {
+        val id = h.optString("vid", "")
+        if (id.isEmpty()) throw GeneralSecurityException("vault id missing")
+        return id
+    }
+
+    /** The vault ID (random 16 bytes, created with the vault). Older vaults may not have one yet. */
+    fun vaultId(): String? = header?.optString("vid", "")?.takeIf { it.isNotEmpty() }
+
+    /** How many times the encrypted data has been re-written; used to detect rolled-back files. */
+    fun revision(): Int = header?.optInt("rev", 0) ?: 0
+
+    private fun ensureVaultId(h: JSONObject): String {
+        val existing = h.optString("vid", "")
+        if (existing.isNotEmpty()) return existing
+        val id = b64(VaultCrypto.randomBytes(16))
+        h.put("vid", id)
+        return id
+    }
 
     private fun paramsFor(maximum: Boolean): Triple<Int, Int, Int> =
         if (maximum) Triple(VaultCrypto.MAX_MEM_KIB, VaultCrypto.MAX_ITER, VaultCrypto.MAX_PAR)
@@ -86,12 +123,15 @@ class VaultStore(private val file: File) {
         val (m, t, p) = paramsFor(maximum)
         val kek = deriveKek(password, salt, m, t, p, secretKey)
         val newDek = VaultCrypto.randomBytes(32)
-        val wrap = VaultCrypto.seal(kek, newDek, aadWrap(m, t, p, true))
+        val vid = b64(VaultCrypto.randomBytes(16))
+        val wrap = VaultCrypto.seal(kek, newDek, aadWrapV3(m, t, p, vid))
         kek.fill(0)
         header = JSONObject()
             .put("v", 2)
             .put("sk", 1)
-            .put("vid", b64(VaultCrypto.randomBytes(16)))
+            .put("vid", vid)
+            .put("wv", 3)
+            .put("rev", 0)
             .put("salt", b64(salt))
             .put("m", m)
             .put("t", t)
@@ -110,8 +150,28 @@ class VaultStore(private val file: File) {
         if (useSk && secretKey == null) return false
         val kek = deriveKek(password, b64d(h.getString("salt")), m, t, p, if (useSk) secretKey else null)
         return try {
-            val d = VaultCrypto.open(kek, b64d(h.getString("wrap")), aadWrap(m, t, p, useSk))
+            val d = VaultCrypto.open(kek, b64d(h.getString("wrap")), wrapAad(h, m, t, p, useSk))
             loadData(d)
+        } catch (e: GeneralSecurityException) {
+            false
+        } finally {
+            kek.fill(0)
+        }
+    }
+
+    /**
+     * Verifies a master password WITHOUT unlocking (used to re-confirm sensitive actions).
+     * Needs the Secret Key when the vault uses one, so it only works while the vault is open.
+     */
+    fun verifyPassword(password: CharArray, secretKey: ByteArray?): Boolean {
+        val h = header ?: throw IllegalStateException("no vault")
+        val (m, t, p) = readParams(h)
+        val useSk = usesSecretKey()
+        if (useSk && secretKey == null) return false
+        val kek = deriveKek(password, b64d(h.getString("salt")), m, t, p, if (useSk) secretKey else null)
+        return try {
+            VaultCrypto.open(kek, b64d(h.getString("wrap")), wrapAad(h, m, t, p, useSk))
+            true
         } catch (e: GeneralSecurityException) {
             false
         } finally {
@@ -130,7 +190,14 @@ class VaultStore(private val file: File) {
         val h = header ?: return false
         val list = mutableListOf<Entry>()
         if (h.has("data")) {
-            val plain = VaultCrypto.open(d, b64d(h.getString("data")), aadData)
+            // data blobs written before the vault-id binding used a fixed context; everything
+            // written from version 1.5 on is bound to vid + revision
+            val plain = if (h.optInt("dv", 1) >= 3) {
+                if (h.optString("vid", "").isEmpty()) return false
+                VaultCrypto.open(d, b64d(h.getString("data")), aadDataV3(h.getString("vid"), h.optInt("rev", 0)))
+            } else {
+                VaultCrypto.open(d, b64d(h.getString("data")), aadDataLegacy)
+            }
             val arr = JSONArray(String(plain, Charsets.UTF_8))
             for (i in 0 until arr.length()) list.add(Entry.fromJson(arr.getJSONObject(i)))
             plain.fill(0)
@@ -150,8 +217,52 @@ class VaultStore(private val file: File) {
 
     fun upsert(e: Entry) {
         val i = entries.indexOfFirst { it.id == e.id }
-        if (i >= 0) entries[i] = e else entries.add(e)
+        if (i >= 0) {
+            // keep the previously stored versions so a bad edit can be undone
+            // (the caller may hand back an entry without its history; the stored one wins)
+            val old = entries[i]
+            val snapshot = HistoryItem.of(old, System.currentTimeMillis())
+            entries[i] = e.copy(history = (listOf(snapshot) + old.history).take(historyPerEntry))
+        } else {
+            entries.add(e)
+        }
         save()
+    }
+
+    /** Rolls an entry back to one of its stored previous versions. The current version is kept in history. */
+    fun restoreHistory(id: String, time: Long): Boolean {
+        val i = entries.indexOfFirst { it.id == id }
+        if (i < 0) return false
+        val cur = entries[i]
+        val item = cur.history.firstOrNull { it.time == time } ?: return false
+        val restored = cur.copy(
+            kind = item.kind,
+            title = item.title,
+            username = item.username,
+            password = item.password,
+            url = item.url,
+            notes = item.notes,
+            totpSecret = item.totpSecret,
+            totpDigits = item.totpDigits,
+            totpPeriod = item.totpPeriod,
+            totpAlgo = item.totpAlgo,
+            pwUpdated = item.pwUpdated,
+            history = (listOf(HistoryItem.of(cur, System.currentTimeMillis())) +
+                cur.history.filterNot { it.time == time }).take(historyPerEntry),
+        )
+        entries[i] = restored
+        save()
+        return true
+    }
+
+    /** Deletes ALL stored previous versions of an entry, without snapshotting the current one. */
+    fun clearHistory(id: String): Boolean {
+        val i = entries.indexOfFirst { it.id == id }
+        if (i < 0) return false
+        if (entries[i].history.isEmpty()) return true
+        entries[i] = entries[i].copy(history = emptyList())
+        save()
+        return true
     }
 
     fun remove(id: String) {
@@ -159,15 +270,22 @@ class VaultStore(private val file: File) {
         save()
     }
 
+    /** Called after every successful save - the app keeps its anti-rollback bookkeeping in sync here. */
+    var afterSave: (() -> Unit)? = null
+
     fun save() {
         val d = dek ?: throw IllegalStateException("locked")
         val h = header ?: throw IllegalStateException("no header")
+        val vid = ensureVaultId(h)
+        val rev = h.optInt("rev", 0) + 1
+        h.put("rev", rev).put("dv", 3)
         val arr = JSONArray()
         entries.forEach { arr.put(it.toJson()) }
         val plain = arr.toString().toByteArray(Charsets.UTF_8)
-        h.put("data", b64(VaultCrypto.seal(d, plain, aadData)))
+        h.put("data", b64(VaultCrypto.seal(d, plain, aadDataV3(vid, rev))))
         plain.fill(0)
         writeHeader()
+        afterSave?.invoke()
     }
 
     private fun writeHeader() {
@@ -195,10 +313,11 @@ class VaultStore(private val file: File) {
         val newDek = VaultCrypto.randomBytes(32)
         val salt = VaultCrypto.randomBytes(16)
         val (m, t, p) = paramsFor(maximum)
+        val vid = ensureVaultId(h)
         val kek = deriveKek(newPw, salt, m, t, p, secretKey)
-        h.put("v", 2).put("sk", 1)
+        h.put("v", 2).put("sk", 1).put("wv", 3)
         h.put("salt", b64(salt)).put("m", m).put("t", t).put("p", p)
-        h.put("wrap", b64(VaultCrypto.seal(kek, newDek, aadWrap(m, t, p, true))))
+        h.put("wrap", b64(VaultCrypto.seal(kek, newDek, aadWrapV3(m, t, p, vid))))
         kek.fill(0)
         dropBio(h)
         oldDek.fill(0)
@@ -221,19 +340,22 @@ class VaultStore(private val file: File) {
         // 1) check the password against the CURRENT settings
         val oldKek = deriveKek(password, b64d(h.getString("salt")), m0, t0, p0, sk)
         try {
-            VaultCrypto.open(oldKek, b64d(h.getString("wrap")), aadWrap(m0, t0, p0, useSk))
+            VaultCrypto.open(oldKek, b64d(h.getString("wrap")), wrapAad(h, m0, t0, p0, useSk))
         } catch (e: GeneralSecurityException) {
             return false
         } finally {
             oldKek.fill(0)
         }
 
-        // 2) wrap the same vault key again under the NEW settings (fresh salt)
+        // 2) wrap the same vault key again under the NEW settings (fresh salt) and upgrade
+        //    the wrap to the vault-id-bound v3 context
         val salt = VaultCrypto.randomBytes(16)
         val (m, t, p) = paramsFor(maximum)
+        val vid = ensureVaultId(h)
         val kek = deriveKek(password, salt, m, t, p, sk)
+        h.put("wv", 3)
         h.put("salt", b64(salt)).put("m", m).put("t", t).put("p", p)
-        h.put("wrap", b64(VaultCrypto.seal(kek, d, aadWrap(m, t, p, useSk))))
+        h.put("wrap", b64(VaultCrypto.seal(kek, d, aadWrapV3(m, t, p, vid))))
         kek.fill(0)
         writeHeader()
         return true
