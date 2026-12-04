@@ -96,22 +96,57 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Decode signing keystore
+      - name: Decode signing keystore (or generate temporary)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::error::Missing signing secrets. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD (see README.md)."
-            exit 1
-          fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-
-      - name: Build signed release APK
-        env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            # Real secrets are configured - sign exactly as before.
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            # TEMPORARY fallback until real signing secrets are configured:
+            # generate a throwaway keystore on the runner and export it, so the
+            # build still produces an installable APK. The keystore is created
+            # fresh on every run and dies with the runner, so it must never be
+            # used for anything published, and builds signed with it cannot
+            # update an APK installed from an earlier run (different key).
+            echo "::warning::KEYSTORE_BASE64 is not set - signing with a TEMPORARY per-run keystore. Do not publish this APK; it cannot update installs signed with a different key. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD (see README.md) to sign with your own key."
+            TEMP_STORE_PASS="ironvault-temp-ci"
+            KEYSTORE="$RUNNER_TEMP/temp-release.jks"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storetype PKCS12 \
+              -storepass "$TEMP_STORE_PASS" \
+              -keypass "$TEMP_STORE_PASS" \
+              -alias ironvault-temp \
+              -keyalg RSA -keysize 4096 -validity 10000 \
+              -dname "CN=IronVault Temporary CI, OU=CI, O=IronVault, L=CI, ST=CI, C=US" \
+              > /dev/null
+            echo "KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$TEMP_STORE_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=ironvault-temp" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$TEMP_STORE_PASS" >> "$GITHUB_ENV"
+            {
+              echo "## Signed with a temporary keystore"
+              echo ""
+              echo "The four signing secrets (\`KEYSTORE_BASE64\`, \`KEYSTORE_PASSWORD\`, \`KEY_ALIAS\`, \`KEY_PASSWORD\`) are not configured in this repository yet, so this build was signed with a keystore generated on the fly."
+              echo ""
+              echo "- The key is new on every run: an already installed APK cannot be updated by this build (uninstall first)."
+              echo "- Do not publish or share APKs signed with the temporary key."
+              echo "- To switch to real signing, add the four secrets (see README.md); this step will pick them up automatically, no workflow change needed."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build signed release APK
+        # KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD all come
+        # from GITHUB_ENV (set above, with secrets or the temporary keystore).
         run: gradle assembleRelease --no-daemon
 
       - name: Upload APK
