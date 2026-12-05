@@ -132,7 +132,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // real JSON implementation for unit tests (Android's own is only a stub on a normal JVM)
     testImplementation("org.json:json:20231013")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.79")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     // UniFFI runtime for the native Rust core (com.ironvault.core bindings)
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 }
