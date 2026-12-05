@@ -101,6 +101,31 @@ passphrase is its only protection; 8 characters was too short for that job.
 - **CodeQL/lint**: CodeQL is wired up; Android lint is not added as a CI gate yet
   (`gradle lint` can be added to the test job when the team is ready for its findings).
 
+### 1.6.8 Inline keyboard suggestions (GPM-style chips)
+`VaultAutofillService.kt`, `AutofillMatch.kt`, `autofill_service_config.xml`, new dependency
+`androidx.autofill:autofill:1.3.0`.
+
+On Android 12+, inline-capable keyboards (Gboard and friends) now show an unlock chip directly
+in the keyboard's suggestion bar — the same entry-point UX as Google Password Manager:
+
+- The service declares `android:supportsInlineSuggestions="true"` and builds the chip from the
+  IME's `InlineSuggestionsRequest` only when the keyboard advertises the v1 UI template
+  (`UiVersions.INLINE_UI_VERSION_1`); anything else falls back to the classic dataset picker.
+- **The chip carries no credential data.** The service never holds plaintext and the vault is
+  always locked while another app is on screen, so the slice contains only the app icon, the
+  app name, and the fill target (web domain or app label) — the same information the old
+  picker dataset already showed. Ranked credential matching still happens exclusively in
+  `AutofillAuthActivity` after unlock (`AutofillMatch.ranked`), re-checked there.
+- Long-press attribution opens IronVault itself (`MainActivity`), not any fill-capable surface.
+- The dataset keeps its `RemoteViews` fallback presentation and its authentication
+  `IntentSender`, so if the keyboard drops the inline UI the dropdown picker still renders it.
+- Android 11 (`minSdk 30`) devices keep the dataset-picker flow: the dataset overload that
+  pairs an inline presentation with a RemoteViews fallback exists from API 31 only.
+- `androidx.autofill:autofill:1.3.0` is pinned in `gradle/verification-metadata.xml` by
+  sha256 (aar, pom, and Gradle module metadata, taken from Google Maven).
+- `AutofillMatchTest` covers the chip text. The slice-building path needs interactive
+  verification on a real phone with Gboard — this sandbox cannot render keyboard UI.
+
 ## A. Real holes that were fixed
 
 ### 1. Sensitive actions now require the current master password

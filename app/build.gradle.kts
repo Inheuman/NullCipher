@@ -122,6 +122,9 @@ dependencies {
     implementation("androidx.fragment:fragment-ktx:1.8.5")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
+    // Inline autofill: builds the v1 suggestion slices the keyboard renders in its
+    // suggestion bar (the Gboard chip flow). Platform inline classes alone can't build them.
+    implementation("androidx.autofill:autofill:1.3.0")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.camera:camera-core:1.4.1")
     implementation("androidx.camera:camera-camera2:1.4.1")

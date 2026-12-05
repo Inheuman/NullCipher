@@ -145,4 +145,20 @@ object AutofillMatch {
                     .thenBy { it.first.username.lowercase() }
             )
             .map { it.first }
+
+    // --- inline keyboard suggestion chip (locked vault, Gboard suggestion bar) ---
+
+    /**
+     * Primary text on the inline keyboard chip. The vault is always locked while another
+     * app is on screen, so like Google Password Manager the chip names the manager, not
+     * a credential; real, ranked credentials appear after unlock (see [ranked]).
+     */
+    fun inlineChipTitle(): String = "IronVault"
+
+    /**
+     * Secondary text on the inline keyboard chip: what the unlock will fill.
+     * [target] is the web domain in browsers, else the app's label/package.
+     */
+    fun inlineChipSubtitle(target: String?): String =
+        if (target.isNullOrBlank()) "Unlock to fill login fields" else "Unlock to fill for $target"
 }

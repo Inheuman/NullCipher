@@ -203,4 +203,20 @@ class AutofillMatchTest {
         assertEquals(0, AutofillMatch.matchRank(e, "bbc.co.uk", null))
         assertEquals(1, AutofillMatch.matchRank(e, "news.bbc.co.uk", null))
     }
+
+    // ---- inline keyboard chip text (locked vault, Gboard suggestion bar) ----
+
+    @Test
+    fun inlineChipTextNamesTheVaultAndTheFillTarget() {
+        assertEquals("IronVault", AutofillMatch.inlineChipTitle())
+        assertEquals("Unlock to fill for example.com", AutofillMatch.inlineChipSubtitle("example.com"))
+        assertEquals("Unlock to fill for SomeApp", AutofillMatch.inlineChipSubtitle("SomeApp"))
+    }
+
+    @Test
+    fun inlineChipTextFallsBackWhenTargetMissing() {
+        assertEquals("Unlock to fill login fields", AutofillMatch.inlineChipSubtitle(null))
+        assertEquals("Unlock to fill login fields", AutofillMatch.inlineChipSubtitle(""))
+        assertEquals("Unlock to fill login fields", AutofillMatch.inlineChipSubtitle("   "))
+    }
 }

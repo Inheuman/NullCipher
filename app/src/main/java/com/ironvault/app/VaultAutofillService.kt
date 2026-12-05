@@ -14,11 +14,16 @@ import android.service.autofill.Dataset
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
+import android.service.autofill.InlinePresentation
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveRequest
 import android.util.Log
 import android.view.autofill.AutofillValue
 import android.widget.RemoteViews
+import android.widget.inline.InlinePresentationSpec
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.v1.InlineSuggestionUi
+import androidx.core.graphics.drawable.IconCompat
 import java.io.File
 
 /**
@@ -50,11 +55,8 @@ class VaultAutofillService : AutofillService() {
             if (!fields.fillable) return callback.onSuccess(null)
 
             // The vault is always locked while another app is on screen (lock on leave),
-            // so the fill always goes through the unlock activity.
-            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-                val target = fields.webDomain ?: appLabel(fields.appPackage)
-                setTextViewText(android.R.id.text1, "IronVault - unlock to fill for $target")
-            }
+            // so the fill always goes through the unlock flow: either the unlock chip in
+            // the keyboard's suggestion bar (inline, Android 12+) or the dataset picker.
             val authIntent = Intent(this, AutofillAuthActivity::class.java).apply {
                 putExtra(AutofillContract.EXTRA_USERNAME_ID, fields.usernameId)
                 putExtra(AutofillContract.EXTRA_PASSWORD_ID, fields.passwordId)
@@ -67,16 +69,18 @@ class VaultAutofillService : AutofillService() {
                 authIntent,
                 PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_MUTABLE
             )
-            val dataset = Dataset.Builder()
-            if (fields.usernameId != null) {
-                dataset.setValue(fields.usernameId, AutofillValue.forText(""), presentation)
-            }
-            if (fields.passwordId != null) {
-                dataset.setValue(fields.passwordId, AutofillValue.forText(""), presentation)
-            }
-            dataset.setAuthentication(pending.intentSender)
             val responseBuilder = FillResponse.Builder()
-                .addDataset(dataset.build())
+            val inlineSpec = if (Build.VERSION.SDK_INT >= 31) inlineV1Spec(request) else null
+            responseBuilder.addDataset(
+                if (inlineSpec != null) {
+                    buildInlineUnlockDataset(fields, pending, inlineSpec)
+                        // slice building never throws into the framework: on any failure the
+                        // classic dataset picker still works
+                        ?: authDataset(fields, pending)
+                } else {
+                    authDataset(fields, pending)
+                }
+            )
             // offer to save new/updated credentials (the save flow unlocks in AutofillSaveActivity)
             val required = listOfNotNull(fields.usernameId, fields.passwordId).toTypedArray()
             if (required.isNotEmpty()) {
@@ -164,6 +168,82 @@ class VaultAutofillService : AutofillService() {
             Log.w("IronVaultAutofill", "notification save failed", e)
             false
         }
+    }
+
+    /**
+     * The IME's inline presentation spec when the keyboard supports the v1 inline UI
+     * template (the one [InlineSuggestionUi] builds), else null. Requires API 31: the
+     * Dataset overload that pairs an inline presentation with a RemoteViews fallback
+     * was added in Android 12; Android 11 devices keep the dataset-picker flow.
+     */
+    private fun inlineV1Spec(request: FillRequest): InlinePresentationSpec? {
+        val inlineRequest = request.inlineSuggestionsRequest ?: return null
+        if (inlineRequest.maxSuggestionCount <= 0) return null
+        val spec = inlineRequest.inlinePresentationSpecs.firstOrNull() ?: return null
+        // The keyboard advertises which UI templates it can render; build chips only for v1.
+        return if (UiVersions.getVersions(spec.style).contains(UiVersions.INLINE_UI_VERSION_1)) {
+            spec
+        } else {
+            null
+        }
+    }
+
+    /**
+     * The locked-vault chip shown in the keyboard's suggestion bar, Google Password
+     * Manager style. The service never holds plaintext and the vault is always locked
+     * while another app is on screen, so - like every password manager - the chip is a
+     * single "unlock" action; matching credential chips appear in [AutofillAuthActivity]
+     * after you unlock, ranked by [AutofillMatch].
+     *
+     * Returns null (never throws) on any failure so the picker flow stays available.
+     */
+    private fun buildInlineUnlockDataset(
+        fields: AutofillParser.Fields,
+        authPending: PendingIntent,
+        spec: InlinePresentationSpec,
+    ): Dataset? = try {
+        val target = fields.webDomain ?: appLabel(fields.appPackage)
+        val slice = InlineSuggestionUi.newContentBuilder(attributionPendingIntent())
+            .setTitle(AutofillMatch.inlineChipTitle())
+            .setSubtitle(AutofillMatch.inlineChipSubtitle(target))
+            .setStartIcon(IconCompat.createWithResource(this, R.mipmap.ic_launcher).toIcon(this))
+            .build()
+            .slice
+        val inline = InlinePresentation(slice, spec, false)
+        // Same text as the picker, so if the keyboard drops the inline UI the
+        // RemoteViews fallback still renders this dataset in the dropdown.
+        val legacy = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+            setTextViewText(android.R.id.text1, "IronVault - unlock to fill for $target")
+        }
+        Dataset.Builder().apply {
+            fields.usernameId?.let { setValue(it, AutofillValue.forText(""), legacy, inline) }
+            fields.passwordId?.let { setValue(it, AutofillValue.forText(""), legacy, inline) }
+            setAuthentication(authPending.intentSender)
+        }.build()
+    } catch (e: Exception) {
+        Log.w("IronVaultAutofill", "inline chip build failed, falling back to picker", e)
+        null
+    }
+
+    /** Long-press on the chip attributes the suggestion to IronVault and opens the vault. */
+    private fun attributionPendingIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        2,
+        Intent(this, MainActivity::class.java),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    /** The classic full-screen dataset picker (pre-inline flow), unchanged. */
+    private fun authDataset(fields: AutofillParser.Fields, authPending: PendingIntent): Dataset {
+        val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
+            val target = fields.webDomain ?: appLabel(fields.appPackage)
+            setTextViewText(android.R.id.text1, "IronVault - unlock to fill for $target")
+        }
+        val builder = Dataset.Builder()
+        fields.usernameId?.let { builder.setValue(it, AutofillValue.forText(""), presentation) }
+        fields.passwordId?.let { builder.setValue(it, AutofillValue.forText(""), presentation) }
+        builder.setAuthentication(authPending.intentSender)
+        return builder.build()
     }
 
     private fun appLabel(pkg: String): String = try {
