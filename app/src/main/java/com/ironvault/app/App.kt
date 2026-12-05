@@ -1280,6 +1280,7 @@ fun SettingsScreen(c: VaultController) {
             Text(
                 "How it's protected: AES-256-GCM encryption, key derived from your master password and Secret Key with " +
                     "Argon2id (" + (if (c.maxArgon) "128 MiB, 4 passes" else "64 MiB, 3 passes") + "). " +
+                    "Crypto core: " + CoreGateway.statusText() + ". " +
                     "This app has no internet permission, locks the moment you leave it, and locks after the " +
                     "inactivity time you chose. " +
                     "Backups need your master password AND Secret Key - keep both safe, in different places.",

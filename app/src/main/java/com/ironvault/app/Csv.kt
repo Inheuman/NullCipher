@@ -178,4 +178,32 @@ object VaultTransfer {
         .put("p", e.password)
         .put("w", e.url.lowercase())
         .toString()
+
+    /**
+     * Splits imported entries into the ones that are NEW (not yet in the vault, and not
+     * duplicated within the import file itself) and how many were skipped as duplicates.
+     * Duplicates mean title + username + password + url identical (case-insensitive where
+     * that doesn't change the secret), so re-importing the same file twice adds nothing
+     * the second time.
+     */
+    fun newEntries(
+        current: List<Entry>,
+        imported: List<Entry>,
+    ): Pair<List<Entry>, Int> {
+        val known = current.filter { !it.isNote }.map { duplicateKey(it) }.toHashSet()
+        val fresh = mutableListOf<Entry>()
+        val seen = HashSet<String>()
+        var duplicates = 0
+        for (e in imported) {
+            val key = duplicateKey(e)
+            when {
+                key in known || key in seen -> duplicates++
+                else -> {
+                    seen.add(key)
+                    fresh.add(e)
+                }
+            }
+        }
+        return Pair(fresh, duplicates)
+    }
 }

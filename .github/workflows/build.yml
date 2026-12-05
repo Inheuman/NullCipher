@@ -156,6 +156,14 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # The native Rust core (libironvault_core.so) is built by Gradle's
+      # buildIronvaultCoreNative task during assembleRelease; it needs the Android
+      # NDK (preinstalled on ubuntu runners) plus Rust targets and cargo-ndk.
+      - name: Set up Rust toolchain for the native core
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
+          cargo install cargo-ndk --locked
+
       - name: Build signed release APK
         # KEYSTORE_PATH / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD all come
         # from GITHUB_ENV (set above, with secrets or the temporary keystore).

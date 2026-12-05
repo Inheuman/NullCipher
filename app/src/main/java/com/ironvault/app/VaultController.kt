@@ -80,6 +80,12 @@ enum class GateAction(val title: String, val explain: String) {
         "Restore a backup",
         "Confirm your master password to replace the current vault with the backup."
     ),
+    IMPORT_CSV(
+        "Import passwords from CSV",
+        "Confirm your master password to merge the entries of a CSV file (Bitwarden, Chrome, " +
+            "LastPass, KeePass, Firefox...) into this vault. Existing entries are kept; " +
+            "duplicates are skipped."
+    ),
     TOTP_REVEAL(
         "Show authenticator codes",
         "Confirm your master password to show and copy one-time codes."
@@ -233,22 +239,19 @@ class VaultController(private val activity: FragmentActivity) {
     // ---------- vault identity: detect a rolled-back / swapped vault file ----------
     //
     // The encrypted data is bound to the vault's random ID and a revision counter (see
-    // VaultStore). This prefs copy lives OUTSIDE the vault file, so restoring an older
-    // copy of vault.json (or a whole other vault) is detectable at the next unlock.
+    // VaultStore), and the last-seen (vid, rev) is recorded OUTSIDE the vault file with a
+    // device-bound HMAC tag (AndroidKeyStore key that cannot be exported or restored from
+    // a backup): rolling the file back to an older save, swapping in a different vault, or
+    // rewriting file AND preferences together is detectable at the next unlock (RollbackGuard).
 
     private fun rememberVaultIdentity() {
         val vid = store.vaultId() ?: return
-        prefs.edit()
-            .putString("vault_vid", vid)
-            .putInt("vault_rev", store.revision())
-            .apply()
+        RollbackGuard.record(prefs, vid, store.revision())
     }
 
     private fun vaultSwapDetected(): Boolean {
         val vid = store.vaultId() ?: return false
-        val savedVid = prefs.getString("vault_vid", null) ?: return false
-        if (savedVid != vid) return true
-        return store.revision() < prefs.getInt("vault_rev", 0)
+        return RollbackGuard.verdict(prefs, vid, store.revision()) == RollbackGuard.Verdict.TAMPERED
     }
 
     private fun warnAboutSwappedVault() {
@@ -753,6 +756,7 @@ class VaultController(private val activity: FragmentActivity) {
             GateAction.DISABLE_BIO -> disableBio()
             GateAction.ERASE_ALL -> eraseAll()
             GateAction.IMPORT_BACKUP -> importHook()
+            GateAction.IMPORT_CSV -> importCsvHook()
             GateAction.TOTP_REVEAL -> totpUnlocked = true
         }
     }
@@ -978,22 +982,16 @@ class VaultController(private val activity: FragmentActivity) {
                 errorMsg = "No logins found in that CSV. Export from the other password manager as CSV and try again."
                 return
             }
-            val existing = entries.map { VaultTransfer.duplicateKey(it) }.toHashSet()
-            var dup = 0
-            val fresh = mutableListOf<Entry>()
-            val seen = HashSet<String>()
-            for (e in parsed) {
-                val key = VaultTransfer.duplicateKey(e)
-                when {
-                    key in existing || key in seen -> dup++
-                    else -> {
-                        seen.add(key)
-                        fresh.add(e)
-                    }
-                }
+            val (fresh, dup) = VaultTransfer.newEntries(entries, parsed)
+            if (fresh.isEmpty()) {
+                toast("Nothing new to import" +
+                    (if (dup > 0) " ($dup duplicates skipped)" else "") + ".")
+                return
             }
             store.addImported(fresh)
             entries = store.entries.toList()
+            // imported entries may contain 2FA seeds: the TOTP lock resets on import
+            totpUnlocked = false
             toast(
                 "Imported ${fresh.size} new entries" +
                     (if (dup > 0) " ($dup duplicates skipped)" else "") +

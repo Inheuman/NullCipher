@@ -142,4 +142,65 @@ class AutofillMatchTest {
             AutofillMatch.baseDomain("EXAMPLE.COM")
         )
     }
+
+    // ---- best-match ranking (exact site first, then same registrable domain) ----
+
+    @Test
+    fun exactHostIsRankedAboveSameRegistrableDomain() {
+        val exact = entry("https://accounts.example.com")
+        val other = entry("https://example.com")
+        // browser is ON accounts.example.com: the exact entry wins
+        assertEquals(0, AutofillMatch.matchRank(exact, "accounts.example.com", null))
+        assertEquals(1, AutofillMatch.matchRank(other, "accounts.example.com", null))
+        // and the reverse: browser on the bare domain, entry points at a subdomain
+        assertEquals(1, AutofillMatch.matchRank(exact, "example.com", null))
+        assertEquals(0, AutofillMatch.matchRank(other, "example.com", null))
+    }
+
+    @Test
+    fun wwwIsFoldedForTheExactMatch() {
+        val e = entry("https://www.example.com")
+        assertEquals(0, AutofillMatch.matchRank(e, "example.com", null))
+        assertEquals(0, AutofillMatch.matchRank(e, "WWW.example.com.", null))
+    }
+
+    @Test
+    fun differentRegistrableDomainsNeverMatchEvenForRanking() {
+        val e = entry("https://example.com")
+        assertEquals(-1, AutofillMatch.matchRank(e, "notexample.com", null))
+        assertEquals(-1, AutofillMatch.matchRank(e, "example.com.evil.io", null))
+        assertEquals(-1, AutofillMatch.matchRank(e, "example.org", null))
+    }
+
+    @Test
+    fun appLinksRankZeroOnlyOnExactPackage() {
+        val e = entry("androidapp://com.example.app")
+        assertEquals(0, AutofillMatch.matchRank(e, null, "com.example.app"))
+        assertEquals(-1, AutofillMatch.matchRank(e, null, "com.example.app.evil"))
+    }
+
+    @Test
+    fun rankedSortsBestFirstThenAlphabetically() {
+        // distinct titles so the alphabetical tiebreak inside the rank-1 group is deterministic
+        val bankExact = Entry(id = "1", title = "Bank", username = "me", password = "p", url = "https://www.mybank.com")   // rank 0
+        val zetaPortal = entry("https://portal.mybank.com").copy(title = "Zeta")                                          // rank 1
+        val alphaMail = entry("https://mail.mybank.com").copy(title = "Alpha")                                            // rank 1
+        val unrelated = entry("https://other.example.org")                                                                // no match
+        val entries = listOf(zetaPortal, unrelated, alphaMail, bankExact)
+        val ranked = AutofillMatch.ranked(entries, "mybank.com", null)
+        assertEquals(listOf(bankExact, alphaMail, zetaPortal), ranked)
+    }
+
+    @Test
+    fun rankedIsEmptyWhenNothingMatches() {
+        assertTrue(AutofillMatch.ranked(listOf(entry("https://a.com"), entry("")), "b.com", null).isEmpty())
+        assertTrue(AutofillMatch.ranked(listOf(entry("https://a.com")), null, null).isEmpty())
+    }
+
+    @Test
+    fun multiPartTldExactAndBaseRanks() {
+        val e = entry("https://www.bbc.co.uk")
+        assertEquals(0, AutofillMatch.matchRank(e, "bbc.co.uk", null))
+        assertEquals(1, AutofillMatch.matchRank(e, "news.bbc.co.uk", null))
+    }
 }

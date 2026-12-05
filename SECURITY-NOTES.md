@@ -68,6 +68,18 @@ passphrase is its only protection; 8 characters was too short for that job.
   file), so a few dozen attachments can't slow down every save and unlock.
 - **Rollback tracking is kept in sync on every save**: `VaultStore.afterSave` updates the
   app's private vid+rev bookkeeping immediately, not just at lock/unlock.
+- **CSV import/export is wired into the UI** (1.6.7): Settings > "Move data between password
+  managers". Export is gated behind the master password AND an explicit plain-text warning;
+  import merges only NEW logins (title + username + password + url identical = duplicate) and
+  resets the TOTP lock (2FA seeds may arrive in the file).
+- **1.6.7 — cryptographic anti-rollback**: the pre-1.6.7 prefs copy of (vid, rev) is now
+  protected by a device-bound HMAC (`RollbackGuard`): an AndroidKeyStore HMAC-SHA256 key
+  (non-exportable, excluded from backups) tags `"ironvault:rollback:v1:<vid>:<rev>"`, and the
+  tag is re-verified against the file at every unlock. A rolled-back file (same vault id,
+  lower revision), a swapped-in different vault, or a rewritten prefs file now fails the tag
+  check instead of only a value comparison. No tag recorded yet (first run, upgrade, app-data
+  restore without prefs) is treated as FRESH, never as an alarm; the same warn + biometric
+  reset behavior as before applies on TAMPERED.
 
 ### 1.6.6 Repository hygiene
 - GitHub Actions are pinned to commit SHAs (latest of the same major version):
@@ -273,14 +285,15 @@ means passwords and 2FA together.
 - **Autofill** widens attack surface (as the review noted); it is opt-in, matches by
   app/web-domain only (see 1.6.1), and its dataset presentation is deliberately minimal.
   Still not implemented: passkeys (WebAuthn/FIDO2) — see item 15.
-- **Rollback detection (B12) is partly honest, as the review pointed out.** The encryption
+- **Rollback detection (B12) is now cryptographically anchored (1.6.7).** The encryption
   catches a transplanted data blob and a data blob that doesn't match the header's revision,
-  but a WHOLE older file (header + data rolled back together) is internally consistent and is
-  only caught by the app's private vid+rev copy in preferences. That copy is now updated on
-  every save (1.6.5), not just at lock/unlock, and clearing prefs or replacing both the file
-  AND prefs requires privileges (root / backup restore) that already defeat bigger controls.
-  Cryptographic rollback detection would need a device-bound MAC of (vid, rev) outside the
-  file — a candidate for a future version.
+  and `RollbackGuard` closes the remaining hole: a device-bound MAC of (vid, rev) lives
+  outside the file (AndroidKeyStore HMAC key, non-exportable, not included in app backups),
+  so a WHOLE older file - or file + prefs rewritten together - no longer verifies at the
+  next unlock. What still defeats it: an attacker who can use the app itself to re-record
+  (i.e. root + unlocked device, which already defeats bigger controls), or a device where
+  the Keystore is unavailable - the guard then degrades to FRESH (plain bookkeeping) rather
+  than raising false alarms.
 - **Autofill save flow on real devices** needs interactive verification (background-activity
   restrictions; notification fallback) — see 1.6.1.
 - **Attachments** are limited to 2 MB each and 5 MB per entry to keep the vault file and
@@ -289,7 +302,7 @@ means passwords and 2FA together.
   Keystore, autofill service) are exercised by CI's build but need a real device for
   interactive verification.
 
-## E. Native Rust core (new in this round — built, tested, not yet wired into the app)
+## E. Native Rust core (wired into the app since 1.6.7)
 
 `native/ironvault-core/` is the crypto layer ported to Rust and exposed through UniFFI,
 following the 1Password/Bitwarden/Signal model (native core, platform UI). It exists so the
@@ -316,9 +329,27 @@ What makes it safe to build on is the equivalence harness:
 - 16 cargo tests + 11 golden-vector JVM tests; `cargo fmt` / `clippy -D warnings` /
   `cargo test --locked` run in CI as a separate job before any APK is built.
 
-The app does not call the core yet — the Kotlin classes remain the implementation until the
-switchover plan in `native/ironvault-core/docs/ANDROID_INTEGRATION.md` is carried out step by
-step (leaf features first: TOTP, autofill matching, kit; then the envelope; then moving
-bulk secret reads off the JVM). While both implementations exist, the golden vectors are the
-contract: any change that makes either side fail them is a compatibility break and does not
-ship.
+The app is wired to the core (1.6.7):
+
+- `CoreGateway` loads `libironvault_core.so` once and probes it (the probe also runs UniFFI's
+  API checksum verification, so a stale .so reads as "not available", never as a crash).
+- The emergency-kit encryption (`KitCrypto.seal` / `open`) and TOTP code generation
+  (`Totp.code`) use the FFI path when the library is present and fall back to the pure-Kotlin
+  implementations otherwise (unit tests always run on the Kotlin path; on devices the CI-built
+  APK ships the native core).
+- The Gradle task `buildIronvaultCoreNative` (app module) builds the .so for all four ABIs
+  with `cargo-ndk --platform 30` and packages them via a generated jniLibs folder; it skips
+  itself with a log message (never an error) when cargo / cargo-ndk / rustup / the NDK are
+  absent. CI's release job installs the toolchain, so CI release APKs always carry the native
+  core. The Settings screen shows which crypto core is active.
+- The UniFFI Kotlin bindings are compiled into the app from
+  `app/src/main/java/com/ironvault/core/ironvault_core.kt` (copied from
+  `native/ironvault-core/bindings/kotlin`; regenerate with
+  `native/ironvault-core/tools/run_bindings_smoke.sh` when the crate API changes). R8 keeps
+  JNA and the bindings (`app/proguard-rules.pro`).
+- Still on the pure-Kotlin path by design: the vault envelope (`VaultStore`) and the autofill
+  matcher (which now ranks best matches and has no Rust counterpart for the ranking). The
+  switchover plan for the envelope remains in `native/ironvault-core/docs/ANDROID_INTEGRATION.md`
+  (leaf features first, envelope next, then moving bulk secret reads off the JVM). While both
+  implementations exist, the golden vectors are the contract: any change that makes either
+  side fail them is a compatibility break and does not ship.

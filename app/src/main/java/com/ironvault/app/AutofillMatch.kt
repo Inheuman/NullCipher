@@ -94,20 +94,55 @@ object AutofillMatch {
      * The actual match rule used by autofill. Both arguments may be null (unknown);
      * when nothing can be verified, nothing matches.
      */
-    fun entryMatches(entry: Entry, webDomain: String?, appPackage: String?): Boolean {
+    fun entryMatches(entry: Entry, webDomain: String?, appPackage: String?): Boolean =
+        matchRank(entry, webDomain, appPackage) >= 0
+
+    // ---- best-match ranking (which of the matching entries to offer first) ----
+
+    /** Host comparison for the exact match: lowercase, no trailing dot, no leading "www.". */
+    private fun normalizedHost(host: String): String =
+        host.trim().lowercase().trimEnd('.').removePrefix("www.")
+
+    /**
+     * Match quality, used to sort the offered entries like the big password managers do:
+     *   0 = exact: the entry's host IS the site the browser is on (after "www." folding),
+     *       or the entry names the requesting app's package exactly
+     *   1 = same site: entry and page sit on the same registrable domain
+     *      ("accounts.example.com" filling for "example.com")
+     *  -1 = no match (never offered)
+     */
+    fun matchRank(entry: Entry, webDomain: String?, appPackage: String?): Int {
         val url = entry.url.trim()
-        if (url.isEmpty()) return false
+        if (url.isEmpty()) return -1
         if (webDomain != null) {
             // browser context: ONLY web-domain matching counts, so an app-link entry is
             // never offered while a web page is asking (and vice versa, see below)
-            val entryHost = hostOf(url) ?: return false
-            val a = baseDomain(entryHost) ?: return false
-            val b = baseDomain(webDomain) ?: return false
-            return a == b
+            val entryHost = hostOf(url) ?: return -1
+            val targetHost = cleanWebDomain(webDomain) ?: return -1
+            if (normalizedHost(entryHost) == normalizedHost(targetHost)) return 0
+            val a = baseDomain(entryHost) ?: return -1
+            val b = baseDomain(targetHost) ?: return -1
+            return if (a == b) 1 else -1
         }
         if (isAppLink(url)) {
-            return appPackage != null && appPackageOf(url) == appPackage.lowercase()
+            val pkg = appPackageOf(url) ?: return -1
+            return if (appPackage != null && pkg == appPackage.lowercase()) 0 else -1
         }
-        return false
+        return -1
     }
+
+    /**
+     * Matching entries sorted best-first: exact matches, then same-registrable-domain
+     * matches, each group alphabetically by title so the order is stable across fills.
+     */
+    fun ranked(entries: List<Entry>, webDomain: String?, appPackage: String?): List<Entry> =
+        entries
+            .map { it to matchRank(it, webDomain, appPackage) }
+            .filter { it.second >= 0 }
+            .sortedWith(
+                compareBy<Pair<Entry, Int>> { it.second }
+                    .thenBy { it.first.title.lowercase() }
+                    .thenBy { it.first.username.lowercase() }
+            )
+            .map { it.first }
 }

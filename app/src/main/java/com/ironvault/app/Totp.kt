@@ -56,6 +56,17 @@ object Totp {
     }
 
     fun code(secret: ByteArray, timeMillis: Long, periodSec: Int, digitCount: Int, algo: String): String {
+        // native Rust core first (equivalence proven by the shared golden vectors);
+        // falls back to the pure-Kotlin implementation (which also coerces parameters)
+        // when the .so is not packaged, or when the native side rejects a parameter
+        // that the Kotlin path would have coerced
+        if (CoreGateway.available) {
+            try {
+                return com.ironvault.core.totpCode(secret, timeMillis, periodSec, digitCount, algo)
+            } catch (e: com.ironvault.core.CoreException) {
+                // fall through to the Kotlin path
+            }
+        }
         val period = periodSec.coerceIn(1, 3600)
         val digits = digitCount.coerceIn(6, 8)
         val counter = timeMillis / 1000 / period

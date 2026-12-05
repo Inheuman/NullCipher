@@ -161,4 +161,46 @@ class CsvTest {
         val second = VaultTransfer.importEntries(csv).first[0]
         assertTrue(first.id != second.id)
     }
+
+    // ---- import merge (what the vault keeps vs skips) ----
+
+    @Test
+    fun newEntriesAddsOnlyUnknownLogins() {
+        val existing = listOf(
+            Entry(id = "1", title = "Mail", username = "a@b.c", password = "p1"),
+            Entry(id = "2", kind = Entry.KIND_NOTE, title = "a note", notes = "not a login"),
+        )
+        val imported = listOf(
+            Entry(id = "n1", title = "Mail", username = "A@B.C", password = "p1"), // duplicate (case-insensitive)
+            Entry(id = "n2", title = "Mail", username = "a@b.c", password = "other"), // different password: NEW
+            Entry(id = "n3", title = "Other site", username = "x", password = "p3"), // new
+            Entry(id = "n4", title = "Other site", username = "x", password = "p3"), // duplicate within the file
+        )
+        val (fresh, dup) = VaultTransfer.newEntries(existing, imported)
+        assertEquals(2, fresh.size)
+        assertEquals(listOf("Mail", "Other site"), fresh.map { it.title })
+        assertEquals(2, dup)
+    }
+
+    @Test
+    fun reimportingTheSameFileTwiceAddsNothing() {
+        val (parsed, _) = VaultTransfer.importEntries("name,url,username,password\nSite,https://s.example.com,u,p\n")
+        val (fresh1, dup1) = VaultTransfer.newEntries(emptyList(), parsed)
+        assertEquals(1, fresh1.size)
+        assertEquals(0, dup1)
+        val (fresh2, dup2) = VaultTransfer.newEntries(fresh1, parsed)
+        assertEquals(0, fresh2.size)
+        assertEquals(1, dup2)
+    }
+
+    @Test
+    fun notesInTheVaultDoNotShadowImportedLogins() {
+        // a note entry has empty username/password/url, so it must not make an imported
+        // login with empty credentials (but a real title) count as a duplicate
+        val existing = listOf(Entry(id = "1", kind = Entry.KIND_NOTE, title = "some note"))
+        val imported = listOf(Entry(id = "n1", title = "Some Note", username = "u", password = "p"))
+        val (fresh, dup) = VaultTransfer.newEntries(existing, imported)
+        assertEquals(1, fresh.size)
+        assertEquals(0, dup)
+    }
 }

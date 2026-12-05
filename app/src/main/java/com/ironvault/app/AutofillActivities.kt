@@ -159,18 +159,24 @@ class AutofillAuthActivity : FragmentActivity() {
      * Builds the fill response from MATCHING entries only. The requester identity comes from
      * the system's fill context (app package + web domain), and the filter is re-checked here,
      * after unlock, so a wrong match can never be introduced by the (locked) service.
+     * Entries are offered best-match first (exact site, then same registrable domain).
      */
     private fun buildResponse(usernameId: AutofillId?, passwordId: AutofillId?): FillResponse? {
         if (usernameId == null && passwordId == null) return null
         val candidates = c.entries
             .filter { !it.isNote && (it.username.isNotBlank() || it.password.isNotBlank()) }
-            .filter { AutofillMatch.entryMatches(it, webDomain, appPackage) }
+            .let { AutofillMatch.ranked(it, webDomain, appPackage) }
             .take(6)
         if (candidates.isEmpty()) return null
         val builder = FillResponse.Builder()
         for (e in candidates) {
+            val label = when {
+                e.title.isNotBlank() && e.username.isNotBlank() -> "${e.title} - ${e.username}"
+                e.title.isNotBlank() -> e.title
+                else -> e.username.ifBlank { "(entry)" }
+            }
             val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1).apply {
-                setTextViewText(android.R.id.text1, e.title.ifBlank { "(entry)" })
+                setTextViewText(android.R.id.text1, label)
             }
             val dataset = Dataset.Builder()
             if (usernameId != null) {

@@ -32,9 +32,23 @@ object KitCrypto {
             "This file is encrypted with your kit passphrase, so syncing it is acceptable.\n" +
             "Never share it.\n"
 
-    /** Seals the kit text with a separate passphrase. Returns the file content as text (JSON). */
+    /** Seals the kit text with a separate passphrase. Returns the file content as text (JSON).
+     *
+     *  Uses the native Rust core when it is loaded (see [CoreGateway]) - the Rust and Kotlin
+     *  implementations produce byte-identical files (proven by the shared golden vectors) -
+     *  and falls back to the pure-Kotlin path otherwise. The passphrase crosses the FFI as
+     *  a string because UniFFI marshals CharBuffer; the native side zeroizes its copy after
+     *  the KDF.
+     */
     fun seal(secretKeyText: String, kitPassphrase: CharArray): String {
         require(secretKeyText.isNotBlank()) { "empty kit" }
+        if (CoreGateway.available) {
+            return try {
+                com.ironvault.core.kitSeal(secretKeyText, String(kitPassphrase))
+            } catch (e: com.ironvault.core.CoreException) {
+                throw IllegalArgumentException(e.message)
+            }
+        }
         val salt = VaultCrypto.randomBytes(16)
         val key = VaultCrypto.deriveKey(kitPassphrase, salt, MEM_KIB, ITER, PAR)
         try {
@@ -53,8 +67,17 @@ object KitCrypto {
         }
     }
 
-    /** Opens a kit file with its passphrase. Returns the kit text, or null for a wrong passphrase / bad file. */
+    /** Opens a kit file with its passphrase. Returns the kit text, or null for a wrong passphrase / bad file.
+     *  Uses the native Rust core when it is loaded (byte-identical format), Kotlin otherwise.
+     */
     fun open(text: String, kitPassphrase: CharArray): String? {
+        if (CoreGateway.available) {
+            return try {
+                com.ironvault.core.kitOpen(text, String(kitPassphrase))
+            } catch (e: Exception) {
+                null
+            }
+        }
         return try {
             val h = JSONObject(text)
             if (h.optString("fmt") != FORMAT) return null
