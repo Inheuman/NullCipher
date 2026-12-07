@@ -378,3 +378,56 @@ The app is wired to the core (1.6.7):
   (leaf features first, envelope next, then moving bulk secret reads off the JVM). While both
   implementations exist, the golden vectors are the contract: any change that makes either
   side fail them is a compatibility break and does not ship.
+
+
+## Version 1.7 security notes
+
+### The vault moved into the Rust core
+When `libironvault_core.so` is packaged, `VaultStore` delegates the whole envelope to
+`CoreVault` over UniFFI: unlock, verify, seal, password change, strength change, export,
+import and the biometric-wrap bookkeeping. The vault key (DEK) and the decrypted entry
+list live in native memory behind a `Mutex<VaultInner>` and are zeroized on lock/drop —
+they no longer sit on the JVM heap where a heap dump (or a malicious same-user process
+pattern) could reach them. The password and Secret Key cross the FFI once per operation
+and are zeroized on the Rust side immediately after use.
+
+Two inherent limits remain, both documented in `native/ironvault-core/src/vault.rs`:
+entry JSON crosses the FFI as text when the UI reads or writes entries (UniFFI string
+marshalling), and vault CREATION briefly touches a fresh DEK on the JVM (the Rust core
+has no `create()`; the envelope is built with the Kotlin reference code and the key is
+handed over and wiped in the same breath). The pure-Kotlin path remains byte-for-byte
+the reference implementation and is what the JVM test suite and golden vectors cover.
+
+### Passkeys (WebAuthn)
+- ES256 keys are generated in software and stored in the encrypted vault (like Bitwarden's
+  vault-stored passkeys). No attestation ("none"), so sites learn nothing about the device.
+- The provider service never decrypts anything; it answers the begin-phase with an entry
+  that opens `PasskeyActivity`. rpId matching is re-checked AFTER unlock inside the app:
+  only entries whose stored passkey has the same rpId (or whose website is on the same
+  registrable domain) can serve a request, so a malicious relying party cannot pull
+  another site's credential.
+- User verification is the fresh vault unlock (password/biometrics), so the UV flag is
+  only set on an actually-verified session. Signature counters are stored per credential
+  and incremented on every assertion.
+
+### YubiKey second factor
+- Model: possession factor, exactly like biometric unlock. It wraps a SECOND copy of the
+  vault key under HKDF(tap-response, salt=vault-id) and stores that wrap in `yubi.bin`
+  NEXT to the vault — never inside backups (export drops it; import requires re-setup).
+- The master password path is untouched: removing yubi.bin (or losing the key) leaves the
+  normal unlock fully functional. A stolen vault file without the phone and the key is
+  still unusable; a stolen PHONE without the key gets the locked vault.
+- The challenge is random 32 bytes generated at setup and stored IN the wrap file: it is
+  not secret, the security rests on the key holding the HMAC secret. Slot 1 must be
+  configured for HMAC-SHA1 challenge-response before setup (`ykman otp chalresp slot1 --generate`).
+
+### Trash semantics
+Trash is recoverability, not extra encryption: trashed entries stay inside the same
+encrypted vault until purged (manually, or automatically after 7/30/90 days). "Delete
+forever" and "Empty trash" remove entries AND their history in the same atomic save.
+
+### Instrumented tests
+The new CI `instrumented` job boots an API 34 emulator and runs connectedDebugAndroidTest:
+the full UI flow (create → unlock → edit → trash → restore), AndroidKeystore round trips
+(DeviceSecret, BioKeys key creation) and manifest wiring checks (autofill service binding,
+passkey provider permission + meta-data, widget provider, and the no-INTERNET guarantee).

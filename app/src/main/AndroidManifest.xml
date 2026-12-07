@@ -2,13 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Deliberately NO INTERNET permission, so this app cannot send data anywhere.
-         The camera is only used to scan 2FA setup QR codes. -->
+         The camera is only used to scan 2FA setup QR codes; NFC only talks to a
+         hardware key the user taps themselves. -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.NFC" />
     <!-- needed only for the fallback "tap to save" autofill notification (Android 13+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- lets the app hide other apps' overlay windows while it is on screen (Android 12+) -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -59,6 +62,50 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:theme="@style/Theme.IronVault" />
+
+        <!-- Passkey provider (Android 14+): the system binds to it when an app or browser
+             asks Credential Manager for a passkey. Like the autofill service it never sees
+             plaintext - PasskeyActivity unlocks the vault and signs locally. The service is
+             INERT on older Android versions. -->
+        <service
+            android:name=".PasskeyProviderService"
+            android:exported="true"
+            android:label="@string/passkey_provider_label"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.credentials.provider"
+                android:resource="@xml/passkey_provider" />
+        </service>
+
+        <activity
+            android:name=".PasskeyActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.IronVault" />
+
+        <!-- YubiKey second-factor setup (one NFC tap; the unlock tap is handled by
+             MainActivity's reader mode while the lock screen is up). -->
+        <activity
+            android:name=".YubiKeyActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.IronVault" />
+
+        <!-- 2FA home-screen widget: shows codes while the vault is open, a locked hint
+             otherwise (nothing sensitive is ever persisted by the widget). -->
+        <receiver
+            android:name=".TotpWidgetProvider"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/totp_widget_info" />
+        </receiver>
 
         <!-- Lets "open attachment" hand a decrypted temp file to a viewer app. -->
         <provider

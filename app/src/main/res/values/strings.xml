@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">IronVault</string>
     <string name="autofill_service_label">IronVault - fill logins</string>
+    <string name="passkey_provider_label">IronVault - passkeys</string>
+    <string name="widget_title">IronVault - 2FA codes</string>
+    <string name="widget_description">Shows your authenticator codes while IronVault is unlocked</string>
 </resources>

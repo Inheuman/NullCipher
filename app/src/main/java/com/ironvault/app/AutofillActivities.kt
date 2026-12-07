@@ -251,15 +251,15 @@ class AutofillSaveActivity : FragmentActivity() {
         val app = intent.getStringExtra(AutofillContract.EXTRA_APP) ?: "App"
         val appPackage = intent.getStringExtra(AutofillContract.EXTRA_APP_PACKAGE) ?: ""
         val webDomain = intent.getStringExtra(AutofillContract.EXTRA_WEB_DOMAIN)?.takeIf { it.isNotBlank() }
-        // prefill the Website field so the saved entry can be matched for autofill later
-        val suggestedUrl = webDomain?.let { "https://$it" }
-            ?: appPackage.takeIf { it.isNotBlank() }?.let { "androidapp://$it" }
-            ?: ""
+        // prefill matching so the saved entry can be autofilled later: a web domain goes
+        // into the Website field, an app context becomes a manual app link
+        val suggestedUrl = webDomain?.let { "https://$it" } ?: ""
+        val suggestedApps = appPackage.takeIf { it.isNotBlank() && webDomain == null }?.let { listOf(it) } ?: emptyList()
 
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    AutofillSaveScreen(c, app, username, password, suggestedUrl)
+                    AutofillSaveScreen(c, app, username, password, suggestedUrl, suggestedApps)
                 }
             }
         }
@@ -280,6 +280,7 @@ class AutofillSaveActivity : FragmentActivity() {
         username: String,
         password: String,
         suggestedUrl: String,
+        suggestedApps: List<String>,
     ) {
         var title by remember { mutableStateOf(app) }
         var user by remember { mutableStateOf(username) }
@@ -317,7 +318,16 @@ class AutofillSaveActivity : FragmentActivity() {
                         PlainField("Name", title, { title = it })
                         PlainField("Username / email", user, { user = it })
                         SecretField(pass, { pass = it }, "Password")
-                        PlainField("Website (used to match autofill)", url, { url = it })
+                        if (suggestedApps.isNotEmpty()) {
+                            Text(
+                                "Will be linked to the app " + suggestedApps.joinToString(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        if (suggestedApps.isEmpty()) {
+                            PlainField("Website (used to match autofill)", url, { url = it })
+                        }
                         Button(
                             onClick = {
                                 c.saveEntry(
@@ -326,6 +336,7 @@ class AutofillSaveActivity : FragmentActivity() {
                                         username = user,
                                         password = pass,
                                         url = url.trim(),
+                                        appLinks = suggestedApps,
                                         pwUpdated = System.currentTimeMillis(),
                                     )
                                 )

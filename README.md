@@ -26,10 +26,60 @@ Offline password manager + TOTP authenticator for Android.
 - **Secure notes, encrypted file attachments (max 2 MB each, 5 MB per entry), entry history
   with restore and a clear-history option**
 - **Android Autofill service (opt-in): fills other apps' logins after an in-app unlock — and only
-  entries whose Website field matches the asking app or web domain, so a fake page can't ask for
-  another site's password; offers to save new logins; passkeys (WebAuthn) are not supported yet**
+  entries whose Website field (primary or additional) matches the asking app or web domain, or
+  entries manually linked to that app, so a fake page can't ask for another site's password;
+  offers to save new logins**
+- **Passkeys (WebAuthn/FIDO2) via Android Credential Manager (Android 14+): IronVault is a
+  credential provider — registration and assertion are signed locally with ES256, the private
+  key lives encrypted inside the vault, attestation is "none"**
+- **Passphrase generator (EFF large wordlist), look-alike character exclusion and per-site
+  generator rules that travel with the site**
+- **Entry types: logins, secure notes, cards, identities, Wi-Fi and SSH keys — plus custom
+  fields (masked when hidden), multiple URLs per entry, tags, folders, favourites**
+- **Trash / recycle bin with restore, auto-purge after a configurable number of days, and a
+  duplicate finder that merges entries without losing any field**
+- **Search with type / tag / folder / favourites filters and five sort orders**
+- **2FA home-screen widget: shows your authenticator codes while the vault is open, a locked
+  hint otherwise**
+- **Optional YubiKey second factor (NFC challenge-response, no external SDK): one tap on the
+  lock screen unlocks, possession factor wraps a second copy of the vault key on this device**
+- **The vault itself lives in the Rust core: the vault key and the decrypted entries are held
+  in native memory (zeroized on lock/drop), not on the JVM heap**
 - Fingerprint unlock only releases a hardware key that opens the AES-GCM-encrypted vault key (bound to this vault)
 - No INTERNET permission, screenshots blocked, locks when you leave the app
+
+## Version 1.7 — what's new
+
+- **Vault in the Rust core**: when the native library is present, unlock/verify/save/password
+  change all run through `CoreVault` (UniFFI); the vault key and entry list live in Rust memory
+  and are zeroized on lock. The pure-Kotlin path stays as the golden-vector-tested reference
+  and is used automatically when the .so is missing (unit tests, no-Rust builds).
+- **Passkeys**: `PasskeyProviderService` answers the Credential Manager "begin" phase, and
+  `PasskeyActivity` (after the in-app unlock) creates ES256 keys and signs challenges. Strict
+  rpId matching happens after unlock, in the app. Enable IronVault as your credential provider
+  in system settings (Android 14+).
+- **Trash**: deleting an entry moves it to the trash (badge on the home screen). Auto-purge
+  after 7/30/90 days or never (Settings). "Delete forever" purges immediately.
+- **Entry types & fields**: cards, identities, Wi-Fi and SSH-key entries; custom fields
+  (hidden = masked in the UI); multiple websites per entry; manual "link this app" packages;
+  tags, folders, favourites.
+- **Duplicate detection & merge**: groups by name+username, username+site and same password;
+  merge keeps the newest password and unions every list field.
+- **Generator upgrades**: passphrase mode (7775-word EFF list, ~13 bits/word), separator and
+  capitalization options, optional 2-digit number, look-alike exclusion (I l 1 | O 0 o B 8 S 5
+  Z 2 G 6 q 9 g) and per-site rules saved on the entry and re-applied on the same registrable
+  domain or app package.
+- **Search & sort**: filter by type, tag, folder, favourites; sort A-Z/Z-A, recent, weakest
+  first, oldest passwords first.
+- **2FA widget**: RemoteViews widget mirroring the unlocked authenticator codes, refreshed on
+  vault changes and timed to the next code expiry; shows a locked state otherwise.
+- **YubiKey unlock**: optional NFC challenge-response (slot 1, HMAC-SHA1) — setup from
+  Settings while the vault is open; on the lock screen, one tap unlocks. The wrap file
+  (yubi.bin) is device-local and never exported with backups.
+- **Instrumented tests + CI emulator**: Compose E2E flow (create → unlock → edit → trash →
+  restore), Keystore/DeviceSecret round trips, manifest wiring checks for autofill, the
+  passkey provider and the widget; a new `instrumented` CI job runs them on an API 34
+  emulator and the release build waits for it.
 
 ## One-time setup: signing secrets
 Add these 4 repository secrets (Settings > Secrets and variables > Actions):

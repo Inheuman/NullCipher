@@ -39,6 +39,18 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri -> c.finishKit(uri) }
 
+    private val yubiSetupLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val digest = result.data?.getByteArrayExtra(YubiKeyActivity.EXTRA_DIGEST)
+        val challenge = result.data?.getByteArrayExtra(YubiKeyActivity.EXTRA_CHALLENGE)
+        c.finishYubiSetup(
+            result.resultCode == YubiKeyActivity.RESULT_TAPPED && digest != null && challenge != null,
+            digest,
+            challenge,
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Blocks screenshots, screen recording and the recent-apps thumbnail.
@@ -68,6 +80,13 @@ class MainActivity : FragmentActivity() {
         c.kitHook = { name ->
             c.suppressLock = true
             kitLauncher.launch(name)
+        }
+        c.yubiSetupHook = { challenge ->
+            c.suppressLock = true
+            yubiSetupLauncher.launch(
+                android.content.Intent(this, YubiKeyActivity::class.java)
+                    .putExtra(YubiKeyActivity.EXTRA_CHALLENGE, challenge)
+            )
         }
 
         setContent {
@@ -114,6 +133,32 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::c.isInitialized) c.checkInactivity()
+        if (::c.isInitialized) {
+            c.checkInactivity()
+            startNfcUnlockIfArmed()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (::c.isInitialized) YubiKeyReader.stop(this)
+    }
+
+    /**
+     * While the lock screen is up and a YubiKey wrap exists for this vault, listen for the
+     * key: one tap sends the stored challenge and unlocks (possession factor).
+     */
+    private fun startNfcUnlockIfArmed() {
+        val challenge = if (::c.isInitialized && c.yubiOn && c.route == Route.Locked) c.yubiChallenge() else null
+        if (challenge != null) {
+            val ok = YubiKeyReader.start(this, YubiKeyCrypto.SLOT_CHAL_HMAC1, challenge) { digest ->
+                if (!c.yubiUnlock(digest)) {
+                    c.errorMsg = "The YubiKey didn't unlock this vault. Use your master password."
+                }
+            }
+            if (!ok) YubiKeyReader.stop(this)
+        } else {
+            YubiKeyReader.stop(this)
+        }
     }
 }

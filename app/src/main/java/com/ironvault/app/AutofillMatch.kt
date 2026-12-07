@@ -6,12 +6,15 @@ package com.ironvault.app
  * Autofill must never offer logins to the wrong recipient: a fake login page must not be able
  * to receive your bank password just because you tapped the wrong item. The rule is strict:
  * an entry is offered ONLY when
- *   - the entry's Website field points at the SAME web domain the browser is on (compared on
- *     the registrable domain, so accounts.example.com matches example.com), or
- *   - the entry's Website field is an explicit app link ("androidapp://com.example.app") that
- *     names the requesting app's package.
- * Entries without a Website field are never offered. If nothing matches, autofill offers
- * nothing (you can still copy from the app).
+ *   - one of the entry's Website fields (the primary URL or any additional URL) points at
+ *     the SAME web domain the browser is on (compared on the registrable domain, so
+ *     accounts.example.com matches example.com), or
+ *   - the entry names the requesting app's package exactly - either through an explicit
+ *     app link ("androidapp://com.example.app") in its Website field, or through the
+ *     manual "link this app to this entry" list.
+ * Entries without any Website field or app link are never offered. If nothing matches,
+ * autofill offers nothing (you can still copy from the app). Trashed entries are never
+ * offered either.
  */
 object AutofillMatch {
 
@@ -91,6 +94,27 @@ object AutofillMatch {
     }
 
     /**
+     * Every web-site candidate of an entry: the primary URL plus all additional URLs
+     * (multi-URL matching), in order, without duplicates.
+     */
+    fun websitesOf(entry: Entry): List<String> =
+        (listOf(entry.url) + entry.urls)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /**
+     * Every Android app package this entry is linked to: explicit "androidapp://" links in
+     * any Website field plus the manually linked packages. Bare package names in the
+     * Website field do not count (they look like sloppy domains); only the explicit
+     * androidapp:// scheme or the manual link list do.
+     */
+    fun appPackagesOf(entry: Entry): List<String> =
+        (websitesOf(entry).mapNotNull { appPackageOf(it) } + entry.appLinks.map { it.trim().lowercase() })
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /**
      * The actual match rule used by autofill. Both arguments may be null (unknown);
      * when nothing can be verified, nothing matches.
      */
@@ -104,29 +128,37 @@ object AutofillMatch {
         host.trim().lowercase().trimEnd('.').removePrefix("www.")
 
     /**
-     * Match quality, used to sort the offered entries like the big password managers do:
-     *   0 = exact: the entry's host IS the site the browser is on (after "www." folding),
-     *       or the entry names the requesting app's package exactly
+     * Rank of the BEST candidate of the entry:
+     *   0 = exact: one of the entry's hosts IS the site the browser is on (after "www."
+     *       folding), or the entry names the requesting app's package exactly
      *   1 = same site: entry and page sit on the same registrable domain
      *      ("accounts.example.com" filling for "example.com")
      *  -1 = no match (never offered)
      */
     fun matchRank(entry: Entry, webDomain: String?, appPackage: String?): Int {
-        val url = entry.url.trim()
-        if (url.isEmpty()) return -1
+        if (entry.isTrashed) return -1
         if (webDomain != null) {
             // browser context: ONLY web-domain matching counts, so an app-link entry is
             // never offered while a web page is asking (and vice versa, see below)
-            val entryHost = hostOf(url) ?: return -1
             val targetHost = cleanWebDomain(webDomain) ?: return -1
-            if (normalizedHost(entryHost) == normalizedHost(targetHost)) return 0
-            val a = baseDomain(entryHost) ?: return -1
-            val b = baseDomain(targetHost) ?: return -1
-            return if (a == b) 1 else -1
+            var best = -1
+            for (u in websitesOf(entry)) {
+                val entryHost = hostOf(u) ?: continue
+                val rank = if (normalizedHost(entryHost) == normalizedHost(targetHost)) {
+                    0
+                } else {
+                    val a = baseDomain(entryHost) ?: continue
+                    val b = baseDomain(targetHost)
+                    if (a == b) 1 else -1
+                }
+                if (rank == 0) return 0
+                if (rank > best) best = rank
+            }
+            return best
         }
-        if (isAppLink(url)) {
-            val pkg = appPackageOf(url) ?: return -1
-            return if (appPackage != null && pkg == appPackage.lowercase()) 0 else -1
+        if (appPackage != null) {
+            val pkg = appPackage.lowercase()
+            return if (appPackagesOf(entry).contains(pkg)) 0 else -1
         }
         return -1
     }

@@ -15,7 +15,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -33,17 +36,28 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -87,7 +101,8 @@ fun App(c: VaultController) {
     val route = c.route
     BackHandler(
         enabled = route is Route.Detail || route is Route.Edit || route == Route.Settings ||
-            route == Route.Health || (route is Route.Kit && !route.firstTime)
+            route == Route.Health || route == Route.Trash || route == Route.Duplicates ||
+            (route is Route.Kit && !route.firstTime)
     ) {
         c.back()
     }
@@ -100,6 +115,8 @@ fun App(c: VaultController) {
             is Route.Edit -> EditScreen(c, route.id)
             Route.Settings -> SettingsScreen(c)
             Route.Health -> HealthScreen(c)
+            Route.Trash -> TrashScreen(c)
+            Route.Duplicates -> DuplicatesScreen(c)
             is Route.Kit -> KitScreen(c, route.firstTime)
         }
     }
@@ -202,6 +219,7 @@ fun PlainField(
     onChange: (String) -> Unit,
     singleLine: Boolean = true,
     keyboardType: KeyboardType = KeyboardType.Text,
+    modifier: Modifier = Modifier.fillMaxWidth(),
 ) {
     // "Private keyboard mode": a password-type field makes keyboards skip learning, suggestions and sync
     val private = LocalPrivateKeyboard.current
@@ -212,7 +230,7 @@ fun PlainField(
         singleLine = singleLine,
         minLines = if (singleLine) 1 else 3,
         keyboardOptions = KeyboardOptions(keyboardType = if (private) KeyboardType.Password else keyboardType),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
     )
 }
 
@@ -362,6 +380,13 @@ fun LockedScreen(c: VaultController) {
                     Text("Use biometrics")
                 }
             }
+            if (c.yubiOn) {
+                Text(
+                    "YubiKey ready - hold the key flat against the BACK of the phone to unlock.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
     }
 }
@@ -371,21 +396,69 @@ fun LockedScreen(c: VaultController) {
 @Composable
 fun HomeScreen(c: VaultController) {
     var query by remember { mutableStateOf("") }
+    var kind by remember { mutableStateOf<String?>(null) }
+    var tag by remember { mutableStateOf<String?>(null) }
+    var folder by remember { mutableStateOf<String?>(null) }
+    var favouritesOnly by remember { mutableStateOf(false) }
+    var sort by remember { mutableStateOf(VaultQuery.Sort.TITLE_AZ) }
+    var showSortMenu by remember { mutableStateOf(false) }
+    var showFolderMenu by remember { mutableStateOf(false) }
     val now = rememberNow()
-    val shown = c.entries
-        .filter {
-            query.isBlank() ||
-                it.title.contains(query, true) ||
-                it.username.contains(query, true) ||
-                it.url.contains(query, true)
-        }
-        .sortedBy { it.title.lowercase() }
+
+    val filter = VaultQuery.Filter(
+        query = query, kind = kind, tag = tag, folder = folder,
+        favouritesOnly = favouritesOnly, trash = false, sort = sort,
+    )
+    val shown = VaultQuery.apply(c.entries, filter)
+    val tags = VaultQuery.allTags(c.entries)
+    val folders = VaultQuery.allFolders(c.entries)
+    val trashCount = VaultQuery.trashCount(c.entries)
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("IronVault") },
                 actions = {
+                    IconButton(onClick = { c.route = Route.Duplicates }) {
+                        Icon(Icons.AutoMirrored.Filled.List, "Find duplicates")
+                    }
+                    IconButton(onClick = { c.route = Route.Trash }) {
+                        BadgedBox(badge = { if (trashCount > 0) Badge { Text("$trashCount") } }) {
+                            Icon(Icons.Default.Delete, "Trash")
+                        }
+                    }
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            Icon(Icons.Default.Menu, "Sort")
+                        }
+                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Title (A-Z)") },
+                                onClick = { sort = VaultQuery.Sort.TITLE_AZ; showSortMenu = false },
+                                trailingIcon = { if (sort == VaultQuery.Sort.TITLE_AZ) Icon(Icons.Default.Check, null) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Title (Z-A)") },
+                                onClick = { sort = VaultQuery.Sort.TITLE_ZA; showSortMenu = false },
+                                trailingIcon = { if (sort == VaultQuery.Sort.TITLE_ZA) Icon(Icons.Default.Check, null) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Recently updated") },
+                                onClick = { sort = VaultQuery.Sort.RECENT; showSortMenu = false },
+                                trailingIcon = { if (sort == VaultQuery.Sort.RECENT) Icon(Icons.Default.Check, null) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Weakest first") },
+                                onClick = { sort = VaultQuery.Sort.WEAKEST; showSortMenu = false },
+                                trailingIcon = { if (sort == VaultQuery.Sort.WEAKEST) Icon(Icons.Default.Check, null) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Oldest passwords first") },
+                                onClick = { sort = VaultQuery.Sort.PASSWORD_AGE; showSortMenu = false },
+                                trailingIcon = { if (sort == VaultQuery.Sort.PASSWORD_AGE) Icon(Icons.Default.Check, null) },
+                            )
+                        }
+                    }
                     IconButton(onClick = { c.lock() }) { Icon(Icons.Default.Lock, "Lock now") }
                     IconButton(onClick = { c.route = Route.Settings }) { Icon(Icons.Default.Settings, "Settings") }
                 }
@@ -410,9 +483,66 @@ fun HomeScreen(c: VaultController) {
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             )
+            // filter chips: type / favourites / tag / folder
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = kind == null && tag == null && folder == null && !favouritesOnly,
+                    onClick = { kind = null; tag = null; folder = null; favouritesOnly = false },
+                    label = { Text("All") },
+                )
+                FilterChip(
+                    selected = favouritesOnly,
+                    onClick = { favouritesOnly = !favouritesOnly },
+                    label = { Text("Favourites") },
+                    leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) },
+                )
+                Entry.KINDS.forEach { (k, label) ->
+                    FilterChip(
+                        selected = kind == k,
+                        onClick = { kind = if (kind == k) null else k },
+                        label = { Text(label) },
+                    )
+                }
+                if (tags.isNotEmpty()) {
+                    tags.take(8).forEach { t ->
+                        FilterChip(
+                            selected = tag == t,
+                            onClick = { tag = if (tag == t) null else t },
+                            label = { Text("#$t") },
+                        )
+                    }
+                }
+                if (folders.isNotEmpty()) {
+                    Box {
+                        FilterChip(
+                            selected = folder != null,
+                            onClick = { showFolderMenu = true },
+                            label = { Text(folder ?: "Folder") },
+                        )
+                        DropdownMenu(expanded = showFolderMenu, onDismissRequest = { showFolderMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Any folder") },
+                                onClick = { folder = null; showFolderMenu = false },
+                            )
+                            folders.forEach { f ->
+                                DropdownMenuItem(
+                                    text = { Text(f) },
+                                    onClick = { folder = f; showFolderMenu = false },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (shown.isEmpty()) {
                 Text(
-                    if (c.entries.isEmpty()) "Nothing here yet. Tap + to add a login or an authenticator code."
+                    if (c.entries.none { !it.isTrashed }) "Nothing here yet. Tap + to add a login or an authenticator code."
                     else "No matches.",
                     modifier = Modifier.padding(24.dp)
                 )
@@ -432,10 +562,34 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
     Card(onClick = { c.route = Route.Detail(e.id) }, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(e.title.ifBlank { "(untitled)" }, style = MaterialTheme.typography.titleMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(e.title.ifBlank { "(untitled)" }, style = MaterialTheme.typography.titleMedium)
+                    if (e.favourite) {
+                        Icon(
+                            Icons.Default.Star, "Favourite",
+                            Modifier.padding(start = 4.dp).size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
                 if (e.username.isNotBlank()) {
                     Text(e.username, style = MaterialTheme.typography.bodyMedium)
                 }
+                if (e.tags.isNotEmpty()) {
+                    Text(
+                        e.tags.joinToString(" ") { "#$it" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (e.passkey != null) {
+                Text(
+                    "passkey",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
             }
             if (e.totpSecret.isNotBlank()) {
                 if (c.totpLockOn && !c.totpUnlocked) {
@@ -476,7 +630,9 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
 fun DetailScreen(c: VaultController, id: String) {
     var showPw by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmPurge by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
+    var revealedField by remember { mutableStateOf<String?>(null) }
     val pickAttachment = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         c.suppressLock = false
         if (uri != null) c.addAttachment(id, uri)
@@ -502,6 +658,14 @@ fun DetailScreen(c: VaultController, id: String) {
                     IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
                 actions = {
+                    IconButton(onClick = { c.saveEntry(e.copy(favourite = !e.favourite)) }) {
+                        Icon(
+                            Icons.Default.Star,
+                            if (e.favourite) "Remove from favourites" else "Add to favourites",
+                            tint = if (e.favourite) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     IconButton(onClick = { c.route = Route.Edit(e.id) }) { Icon(Icons.Default.Edit, "Edit") }
                     IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Default.Delete, "Delete") }
                 }
@@ -515,6 +679,32 @@ fun DetailScreen(c: VaultController, id: String) {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (e.isTrashed) {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "This item is in the trash.",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { c.restoreEntry(e.id) }) { Text("Restore") }
+                            OutlinedButton(
+                                onClick = { confirmPurge = true },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            ) { Text("Delete forever") }
+                        }
+                    }
+                }
+            }
+            if (e.tags.isNotEmpty() || e.folder.isNotBlank()) {
+                Text(
+                    (if (e.folder.isNotBlank()) "Folder: ${e.folder}  " else "") +
+                        e.tags.joinToString(" ") { "#$it" },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (e.isNote) {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -566,18 +756,64 @@ fun DetailScreen(c: VaultController, id: String) {
                     }
                 }
                 if (e.username.isNotBlank()) {
-                    FieldRow("Username", e.username) {
+                    FieldRow(e.usernameLabel, e.username) {
                         TextButton(onClick = { c.copy("Username", e.username) }) { Text("Copy") }
                     }
                 }
                 if (e.password.isNotBlank()) {
-                    FieldRow("Password", if (showPw) e.password else "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022") {
+                    FieldRow(e.passwordLabel, if (showPw) e.password else "\u2022".repeat(12)) {
                         TextButton(onClick = { showPw = !showPw }) { Text(if (showPw) "Hide" else "Show") }
                         TextButton(onClick = { c.copy("Password", e.password) }) { Text("Copy") }
                     }
                 }
-                if (e.url.isNotBlank()) FieldRow("Website", e.url)
+                // every website field, primary first
+                for (u in AutofillMatch.websitesOf(e)) {
+                    FieldRow(
+                        if (u == e.url.trim()) "Website" else "Also on",
+                        u,
+                    ) {
+                        TextButton(onClick = { c.copy("Website", u) }) { Text("Copy") }
+                    }
+                }
+                if (e.appLinks.isNotEmpty()) {
+                    for (pkg in e.appLinks) {
+                        FieldRow("Linked app", pkg) {
+                            TextButton(onClick = { c.copy("Package", pkg) }) { Text("Copy") }
+                        }
+                    }
+                }
+                e.customFields.forEach { f ->
+                    val shown = revealedField == f.id
+                    FieldRow(f.label, if (f.hidden && !shown) "\u2022".repeat(10) else f.value.ifBlank { "(empty)" }) {
+                        if (f.hidden) {
+                            TextButton(onClick = { revealedField = if (shown) null else f.id }) {
+                                Text(if (shown) "Hide" else "Show")
+                            }
+                        }
+                        TextButton(onClick = { c.copy(f.label.ifBlank { "Field" }, f.value) }) { Text("Copy") }
+                    }
+                }
                 if (e.notes.isNotBlank()) FieldRow("Notes", e.notes)
+            }
+
+            // the passkey stored on this entry (created via Credential Manager, Android 14+)
+            e.passkey?.let { pk ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Passkey", style = MaterialTheme.typography.labelMedium)
+                        Text("For: ${pk.rpId.ifBlank { "?" }}", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Created " + (if (pk.createdAt > 0) java.text.DateFormat.getDateInstance().format(java.util.Date(pk.createdAt)) else "earlier") +
+                                "  -  " + pk.signCount + " sign-ins so far. The private key never leaves your encrypted vault.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        TextButton(onClick = {
+                            c.saveEntry(e.copy(passkey = null))
+                            c.toast("Passkey removed from this item")
+                        }) { Text("Remove this passkey") }
+                    }
+                }
             }
 
             // attachments (stored encrypted inside the vault)
@@ -646,10 +882,26 @@ fun DetailScreen(c: VaultController, id: String) {
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete this item?") },
-            text = { Text("This can't be undone.") },
-            confirmButton = { TextButton(onClick = { c.deleteEntry(e.id) }) { Text("Delete") } },
+            title = { Text("Move to trash?") },
+            text = { Text(
+                "\u201C${e.title.ifBlank { "This item" }}\u201D will be moved to the trash and kept there for " +
+                    "a while - restore it any time. IronVault permanently removes trashed items " +
+                    (if (c.trashDays > 0) "after ${c.trashDays} days" else "only when you empty the trash") + "."
+            ) },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; c.trashEntry(e.id) }) { Text("Move to trash") } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (confirmPurge) {
+        AlertDialog(
+            onDismissRequest = { confirmPurge = false },
+            title = { Text("Delete forever?") },
+            text = { Text("This permanently deletes the item AND all of its history. There is no undo.") },
+            confirmButton = {
+                TextButton(onClick = { confirmPurge = false; c.purgeEntries(listOf(e.id)) }) { Text("Delete forever") }
+            },
+            dismissButton = { TextButton(onClick = { confirmPurge = false }) { Text("Cancel") } }
         )
     }
 
@@ -684,25 +936,60 @@ fun EditScreen(c: VaultController, id: String?) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val existing = remember(id) { id?.let { c.find(it) } }
-    var isNote by remember(id) { mutableStateOf(existing?.isNote ?: false) }
+    var kind by remember(id) { mutableStateOf(existing?.kind ?: Entry.KIND_LOGIN) }
     var title by remember { mutableStateOf(existing?.title ?: "") }
     var username by remember { mutableStateOf(existing?.username ?: "") }
     var password by remember { mutableStateOf(existing?.password ?: "") }
     var url by remember { mutableStateOf(existing?.url ?: "") }
+    var extraUrls by remember { mutableStateOf(existing?.urls ?: emptyList()) }
+    var appLinks by remember { mutableStateOf(existing?.appLinks ?: emptyList()) }
+    var customFields by remember { mutableStateOf(existing?.customFields ?: emptyList()) }
+    var tagsText by remember { mutableStateOf(existing?.tags?.joinToString(", ") ?: "") }
+    var folder by remember { mutableStateOf(existing?.folder ?: "") }
+    var favourite by remember { mutableStateOf(existing?.favourite ?: false) }
     var notes by remember { mutableStateOf(existing?.notes ?: "") }
     var totp by remember { mutableStateOf(existing?.totpSecret ?: "") }
+    var saveSiteRule by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf<String?>(null) }
     var scanInfo by remember { mutableStateOf<String?>(null) }
     var scanning by remember { mutableStateOf(false) }
 
+    // ---- generator state (upgraded: passphrase mode, look-alikes, per-site rules) ----
     var showGen by remember { mutableStateOf(false) }
-    var genLen by remember { mutableIntStateOf(20) }
-    var genLower by remember { mutableStateOf(true) }
-    var genUpper by remember { mutableStateOf(true) }
-    var genNums by remember { mutableStateOf(true) }
-    var genSyms by remember { mutableStateOf(true) }
+    var genMode by remember { mutableStateOf(existing?.gen?.mode ?: GenRule.MODE_CHARS) }
+    var genLen by remember { mutableIntStateOf(existing?.gen?.length ?: 20) }
+    var genLower by remember { mutableStateOf(existing?.gen?.lower ?: true) }
+    var genUpper by remember { mutableStateOf(existing?.gen?.upper ?: true) }
+    var genNums by remember { mutableStateOf(existing?.gen?.digits ?: true) }
+    var genSyms by remember { mutableStateOf(existing?.gen?.symbols ?: true) }
+    var genNoLookalike by remember { mutableStateOf(existing?.gen?.noLookalike ?: false) }
+    var genWords by remember { mutableIntStateOf(existing?.gen?.words ?: 6) }
+    var genSep by remember { mutableStateOf(existing?.gen?.separator ?: "-") }
+    var genCap by remember { mutableStateOf(existing?.gen?.capitalize ?: true) }
+    var genNumber by remember { mutableStateOf(existing?.gen?.addNumber ?: false) }
+    var genOut by remember { mutableStateOf("") }
 
     BackHandler(enabled = scanning) { scanning = false }
+
+    val websitesForRules = (listOf(url) + extraUrls).filter { it.isNotBlank() }
+    val packagesForRules = (appLinks + listOfNotNull(AutofillMatch.appPackageOf(url))).filter { it.isNotBlank() }
+    val siteRule = remember(url, extraUrls, appLinks, c.entries.size) {
+        GeneratorRules.ruleFor(c.entries.filter { it.id != id }, websitesForRules, packagesForRules)
+    }
+
+    fun currentRule(): GenRule = GenRule(
+        mode = genMode,
+        length = genLen,
+        lower = genLower,
+        upper = genUpper,
+        digits = genNums,
+        symbols = genSyms,
+        noLookalike = genNoLookalike,
+        words = genWords,
+        separator = genSep,
+        capitalize = genCap,
+        addNumber = genNumber,
+    )
 
     fun applyQr(text: String) {
         val raw = text.trim()
@@ -756,19 +1043,30 @@ fun EditScreen(c: VaultController, id: String?) {
             err = "Please give it a title."
             return
         }
+        val tags = tagsText.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         c.saveEntry(
             Entry(
                 id = existing?.id ?: UUID.randomUUID().toString(),
-                kind = if (isNote) Entry.KIND_NOTE else Entry.KIND_LOGIN,
+                kind = kind,
                 title = t,
-                username = if (isNote) "" else u,
-                password = if (isNote) "" else password,
+                username = if (kind == Entry.KIND_NOTE) "" else u,
+                password = if (kind == Entry.KIND_NOTE) "" else password,
                 url = url.trim(),
+                urls = extraUrls.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+                appLinks = appLinks.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct(),
+                customFields = customFields.map { it.copy(label = it.label.trim()) }.filter { it.label.isNotEmpty() || it.value.isNotEmpty() },
+                tags = tags,
+                folder = folder.trim(),
+                favourite = favourite,
+                trashedAt = existing?.trashedAt ?: 0L,
                 notes = notes,
-                totpSecret = if (isNote) "" else secret,
+                totpSecret = if (kind == Entry.KIND_NOTE) "" else secret,
                 totpDigits = digits,
                 totpPeriod = period,
                 totpAlgo = algo,
+                pwUpdated = existing?.pwUpdated ?: 0L,
+                gen = if (saveSiteRule) currentRule() else existing?.gen,
+                passkey = existing?.passkey,
                 attachments = existing?.attachments ?: emptyList(),
                 history = existing?.history ?: emptyList(),
             )
@@ -843,74 +1141,384 @@ fun EditScreen(c: VaultController, id: String?) {
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (isNote) {
-                        OutlinedButton(onClick = { isNote = false }, modifier = Modifier.weight(1f)) { Text("Login") }
-                        Button(onClick = {}, modifier = Modifier.weight(1f)) { Text("Secure note") }
-                    } else {
-                        Button(onClick = {}, modifier = Modifier.weight(1f)) { Text("Login") }
-                        OutlinedButton(onClick = { isNote = true }, modifier = Modifier.weight(1f)) { Text("Secure note") }
+                // ---- item type ----
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Entry.KINDS.forEach { (k, label) ->
+                        if (kind == k) {
+                            Button(onClick = {}, contentPadding = PaddingValues(horizontal = 14.dp)) { Text(label) }
+                        } else {
+                            OutlinedButton(onClick = { kind = k }, contentPadding = PaddingValues(horizontal = 14.dp)) { Text(label) }
+                        }
                     }
                 }
                 Text(
-                    if (isNote) "A secure note is just encrypted text - for recovery codes, Wi-Fi keys, seeds, anything."
-                    else "A login stores a username, a password and optionally an authenticator code.",
+                    when (kind) {
+                        Entry.KIND_CARD -> "A card stores the number, holder, expiry and CVV as hidden fields."
+                        Entry.KIND_IDENTITY -> "An identity stores a name plus any personal data as fields (passport, address...)."
+                        Entry.KIND_WIFI -> "A Wi-Fi entry stores the network name (SSID) and its password."
+                        Entry.KIND_SSHKEY -> "An SSH key entry stores the passphrase and the key material as fields."
+                        Entry.KIND_NOTE -> "A secure note is just encrypted text - for recovery codes, seeds, anything."
+                        else -> "A login stores a username, a password and optionally an authenticator code."
+                    },
                     style = MaterialTheme.typography.bodySmall
                 )
                 PlainField("Title", title, { title = it })
-                if (isNote) {
+                if (kind == Entry.KIND_NOTE) {
                     PlainField("Note", notes, { notes = it }, singleLine = false)
                 } else {
-                PlainField("Username / email", username, { username = it })
-                SecretField(password, { password = it }, "Password")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = {
-                        password = PasswordGenerator.generate(genLen, genLower, genUpper, genNums, genSyms)
-                    }) { Text("Generate") }
-                    TextButton(onClick = { showGen = !showGen }) { Text(if (showGen) "Hide options" else "Options") }
-                }
-                if (showGen) {
-                    Text("Length: $genLen")
-                    Slider(
-                        value = genLen.toFloat(),
-                        onValueChange = { genLen = it.roundToInt() },
-                        valueRange = 8f..64f
-                    )
-                    CheckRow("Lowercase (a-z)", genLower) { genLower = it }
-                    CheckRow("Uppercase (A-Z)", genUpper) { genUpper = it }
-                    CheckRow("Numbers (0-9)", genNums) { genNums = it }
-                    CheckRow("Symbols (!@#...)", genSyms) { genSyms = it }
-                }
-                PlainField("Website", url, { url = it }, keyboardType = KeyboardType.Uri)
-                SecretField(totp, { totp = it }, "Authenticator key or otpauth:// link (optional)")
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = {
-                        err = null
-                        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
-                            PackageManager.PERMISSION_GRANTED
-                        ) {
-                            scanning = true
-                        } else {
-                            c.suppressLock = true
-                            camPermission.launch(Manifest.permission.CAMERA)
+                    PlainField(kind.usernameLabel, username, { username = it })
+                    SecretField(password, { password = it }, kind.passwordLabel)
+                    // ---- the upgraded generator ----
+                    siteRule?.let { rule ->
+                        val ruleDesc = buildString {
+                            if (rule.mode == GenRule.MODE_WORDS) append("passphrase, ${rule.words} words")
+                            else append("${rule.length} characters")
+                            if (!rule.symbols) append(", no symbols")
+                            if (rule.noLookalike) append(", no look-alikes")
                         }
-                    }) { Text("Scan QR") }
-                    OutlinedButton(onClick = {
-                        err = null
-                        c.suppressLock = true
-                        pickLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        Text(
+                            "Site rule for this site: $ruleDesc",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
                         )
-                    }) { Text("From gallery") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = { genOut = PasswordGenerator.generate(currentRule()) }) {
+                            Text("Generate")
+                        }
+                        TextButton(onClick = { showGen = !showGen }) { Text(if (showGen) "Hide options" else "Options") }
+                    }
+                    if (genOut.isNotBlank()) {
+                        Text(
+                            genOut,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.clickable { password = genOut },
+                        )
+                        Text("Tap the generated password to use it", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (showGen) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (genMode == GenRule.MODE_CHARS) {
+                                Button(onClick = {}, contentPadding = PaddingValues(horizontal = 14.dp)) { Text("Characters") }
+                                OutlinedButton(
+                                    onClick = { genMode = GenRule.MODE_WORDS },
+                                    contentPadding = PaddingValues(horizontal = 14.dp),
+                                ) { Text("Passphrase") }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { genMode = GenRule.MODE_CHARS },
+                                    contentPadding = PaddingValues(horizontal = 14.dp),
+                                ) { Text("Characters") }
+                                Button(onClick = {}, contentPadding = PaddingValues(horizontal = 14.dp)) { Text("Passphrase") }
+                            }
+                        }
+                        if (genMode == GenRule.MODE_CHARS) {
+                            Text("Length: $genLen")
+                            Slider(
+                                value = genLen.toFloat(),
+                                onValueChange = { genLen = it.roundToInt() },
+                                valueRange = 8f..64f
+                            )
+                            CheckRow("Lowercase (a-z)", genLower) { genLower = it }
+                            CheckRow("Uppercase (A-Z)", genUpper) { genUpper = it }
+                            CheckRow("Numbers (0-9)", genNums) { genNums = it }
+                            CheckRow("Symbols (!@#...)", genSyms) { genSyms = it }
+                            CheckRow("Exclude look-alikes (I l 1 O 0 B 8...)", genNoLookalike) { genNoLookalike = it }
+                        } else {
+                            Text("Words: $genWords (~${genWords * 13} bits of entropy)")
+                            Slider(
+                                value = genWords.toFloat(),
+                                onValueChange = { genWords = it.roundToInt() },
+                                valueRange = 3f..12f,
+                                steps = 8,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("-", ".", "_", " ").forEach { sep ->
+                                    val label = if (sep == " ") "space" else sep
+                                    if (genSep == sep) {
+                                        Button(onClick = {}, contentPadding = PaddingValues(horizontal = 12.dp)) { Text(label) }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { genSep = sep },
+                                            contentPadding = PaddingValues(horizontal = 12.dp),
+                                        ) { Text(label) }
+                                    }
+                                }
+                            }
+                            CheckRow("Capitalize words", genCap) { genCap = it }
+                            CheckRow("Add a 2-digit number", genNumber) { genNumber = it }
+                        }
+                        if (url.isNotBlank() || appLinks.isNotEmpty()) {
+                            CheckRow(
+                                "Save these options as the rule for this site",
+                                saveSiteRule,
+                            ) { saveSiteRule = it }
+                        }
+                    }
+                    PlainField("Website", url, { url = it }, keyboardType = KeyboardType.Uri)
+                    // ---- additional websites (multi-URL matching) ----
+                    extraUrls.forEachIndexed { i, u ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PlainField(
+                                "Also works on (URL ${i + 1})",
+                                u,
+                                { v -> extraUrls = extraUrls.toMutableList().also { m -> m[i] = v } },
+                                keyboardType = KeyboardType.Uri,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { extraUrls = extraUrls.filterIndexed { j, _ -> j != i } }) {
+                                Icon(Icons.Default.Close, "Remove URL")
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = { extraUrls = extraUrls + "" }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Add another website")
+                    }
+                    // ---- linked apps (manual app matching) ----
+                    appLinks.forEachIndexed { i, pkg ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PlainField(
+                                "Linked app (package)",
+                                pkg,
+                                { v -> appLinks = appLinks.toMutableList().also { m -> m[i] = v } },
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = { appLinks = appLinks.filterIndexed { j, _ -> j != i } }) {
+                                Icon(Icons.Default.Close, "Remove app")
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = { appLinks = appLinks + "" }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Link an app to this entry (package name)")
+                    }
+                    SecretField(totp, { totp = it }, "Authenticator key or otpauth:// link (optional)")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(onClick = {
+                            err = null
+                            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                scanning = true
+                            } else {
+                                c.suppressLock = true
+                                camPermission.launch(Manifest.permission.CAMERA)
+                            }
+                        }) { Text("Scan QR") }
+                        OutlinedButton(onClick = {
+                            err = null
+                            c.suppressLock = true
+                            pickLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        }) { Text("From gallery") }
+                    }
+                    // ---- custom fields ----
+                    Text("Custom fields", style = MaterialTheme.typography.titleSmall)
+                    customFields.forEachIndexed { i, f ->
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                PlainField("Label", f.label, { v -> customFields = customFields.toMutableList().also { it[i] = f.copy(label = v) } })
+                                if (f.hidden) {
+                                    SecretField(f.value, { v -> customFields = customFields.toMutableList().also { it[i] = f.copy(value = v) } }, "Value")
+                                } else {
+                                    PlainField("Value", f.value, { v -> customFields = customFields.toMutableList().also { it[i] = f.copy(value = v) } })
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CheckRow("Hidden (masked, e.g. CVV)", f.hidden) { h ->
+                                        customFields = customFields.toMutableList().also { it[i] = f.copy(hidden = h) }
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    IconButton(onClick = { customFields = customFields.filterIndexed { j, _ -> j != i } }) {
+                                        Icon(Icons.Default.Close, "Remove field")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = { customFields = customFields + CustomField() }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Add custom field")
+                    }
                 }
-                }
+                // ---- organization: tags / folder / favourite ----
+                PlainField("Tags (comma-separated)", tagsText, { tagsText = it })
+                PlainField("Folder", folder, { folder = it })
+                CheckRow("Favourite (pin in the Favourites filter)", favourite) { favourite = it }
                 scanInfo?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
-                if (!isNote) {
+                if (kind != Entry.KIND_NOTE) {
                     PlainField("Notes", notes, { notes = it }, singleLine = false)
                 }
                 err?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) { Text("Save") }
                 TextButton(onClick = { c.back() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- trash
+
+@Composable
+fun TrashScreen(c: VaultController) {
+    var confirmEmpty by remember { mutableStateOf(false) }
+    var confirmPurge by remember { mutableStateOf<Entry?>(null) }
+    val trashed = c.entries.filter { it.isTrashed }.sortedBy { it.trashedAt }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Trash") },
+                navigationIcon = {
+                    IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                },
+                actions = {
+                    if (trashed.isNotEmpty()) {
+                        TextButton(onClick = { confirmEmpty = true }) { Text("Empty trash") }
+                    }
+                }
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier
+                .padding(pad)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                if (c.trashDays > 0) {
+                    "Items stay here for ${c.trashDays} days, then they are permanently deleted " +
+                        "(change this in Settings). Until then you can restore them."
+                } else {
+                    "Items stay here until you empty the trash - nothing is deleted automatically."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (trashed.isEmpty()) {
+                Text("The trash is empty.")
+            }
+            trashed.forEach { e ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(e.title.ifBlank { "(untitled)" }, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "deleted " + java.text.DateFormat.getDateTimeInstance()
+                                        .format(java.util.Date(e.trashedAt)),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(onClick = { c.restoreEntry(e.id) }) { Text("Restore") }
+                            TextButton(
+                                onClick = { confirmPurge = e },
+                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            ) { Text("Delete") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmEmpty) {
+        AlertDialog(
+            onDismissRequest = { confirmEmpty = false },
+            title = { Text("Empty the trash?") },
+            text = { Text("This permanently deletes all ${trashed.size} item(s) in the trash, including their history. There is no undo.") },
+            confirmButton = {
+                TextButton(onClick = { confirmEmpty = false; c.emptyTrash() }) { Text("Empty trash") }
+            },
+            dismissButton = { TextButton(onClick = { confirmEmpty = false }) { Text("Cancel") } }
+        )
+    }
+    confirmPurge?.let { e ->
+        AlertDialog(
+            onDismissRequest = { confirmPurge = null },
+            title = { Text("Delete \"${e.title.ifBlank { "this item" }}\" forever?") },
+            text = { Text("This permanently deletes the item AND all of its history. There is no undo.") },
+            confirmButton = {
+                TextButton(onClick = { confirmPurge = null; c.purgeEntries(listOf(e.id)) }) { Text("Delete forever") }
+            },
+            dismissButton = { TextButton(onClick = { confirmPurge = null }) { Text("Cancel") } }
+        )
+    }
+}
+
+// ---------------------------------------------------------------- duplicates
+
+@Composable
+fun DuplicatesScreen(c: VaultController) {
+    val groups = remember(c.entries.size) { Duplicates.find(c.entries) }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Duplicates") },
+                navigationIcon = {
+                    IconButton(onClick = { c.back() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                }
+            )
+        }
+    ) { pad ->
+        Column(
+            Modifier
+                .padding(pad)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                "Entries that look like the same account. Merging keeps the newest password, unions every " +
+                    "website, app link, tag and custom field, and keeps the newest entry's history - nothing is lost.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (groups.isEmpty()) {
+                Text("No duplicates found. Everything looks unique.")
+            }
+            groups.forEach { group ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            group.reasons.joinToString(" · "),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        val keep = group.entries.maxByOrNull { it.pwUpdated } ?: group.entries.first()
+                        group.entries.forEach { e ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        (if (e.id == keep.id) "★ " else "") + e.title.ifBlank { "(untitled)" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        e.username.ifBlank { "-"} + "  ·  " + e.url.ifBlank { "-" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (e.id != keep.id) {
+                                    TextButton(onClick = { c.route = Route.Detail(e.id) }) { Text("Open") }
+                                }
+                            }
+                        }
+                        if (group.entries.size > 1) {
+                            Button(
+                                onClick = { c.mergeEntries(group.entries.map { it.id }, keep.id) },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Merge into \"${keep.title.ifBlank { "newest" }}\"") }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1165,11 +1773,97 @@ fun SettingsScreen(c: VaultController) {
                         Text(
                             "Heads-up: autofill is convenient but widens the attack surface - any app that " +
                                 "can draw overlays or abuse the system's autofill flow becomes more interesting " +
-                                "to attackers. Keep it off if you don't need it. Passkeys (WebAuthn) are not " +
-                                "supported by this version.",
+                                "to attackers. Keep it off if you don't need it.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Trash & organization", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Deleted items go to the trash first (with a badge on the home screen) and are permanently " +
+                            "removed after this many days - or never, if you choose to empty it yourself. " +
+                            "Use the duplicate finder to merge accidental double entries.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(0, 7, 30, 90).forEach { d ->
+                            val label = if (d == 0) "Never" else "${d}d"
+                            if (c.trashDays == d) {
+                                Button(
+                                    onClick = { c.updateTrashDays(d) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp)
+                                ) { Text(label) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { c.updateTrashDays(d) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp)
+                                ) { Text(label) }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { c.route = Route.Trash }, modifier = Modifier.weight(1f)) {
+                            Text("Open trash")
+                        }
+                        OutlinedButton(onClick = { c.route = Route.Duplicates }, modifier = Modifier.weight(1f)) {
+                            Text("Find duplicates")
+                        }
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("YubiKey unlock", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Optional possession factor: hold a hardware key (YubiKey or any FIDO key " +
+                                    "with an HMAC-SHA1 challenge-response slot 1) against the back of the phone " +
+                                    "while the lock screen is up, and the vault opens. The key never replaces " +
+                                    "your master password - it wraps a SECOND copy of the vault key, stored only " +
+                                    "on this device. Needs NFC and a one-time setup tap.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = c.yubiOn,
+                            onCheckedChange = {
+                                if (it) c.startYubiSetup() else c.requestGate(GateAction.DISABLE_YUBI)
+                            },
+                        )
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Passkeys (Android 14+)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "IronVault is a Credential Manager passkey provider: sites and apps that offer " +
+                            "passkeys can store their FIDO2 credentials in your vault (ES256, no attestation, " +
+                            "private key encrypted inside the vault). Making IronVault the system-wide " +
+                            "provider hands filling to it - keep your autofill provider if you prefer.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                ctx.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings.ACTION_SETTINGS
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                c.toast("Open system settings > Passwords > IronVault")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Open system settings to enable the provider") }
                 }
             }
 

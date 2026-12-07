@@ -51,8 +51,9 @@ android {
         applicationId = "com.ironvault.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.6"
+        versionCode = 8
+        versionName = "1.7"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -125,6 +126,9 @@ dependencies {
     // Inline autofill: builds the v1 suggestion slices the keyboard renders in its
     // suggestion bar (the Gboard chip flow). Platform inline classes alone can't build them.
     implementation("androidx.autofill:autofill:1.3.0")
+    // Credential Manager: the passkey provider surface (services + PendingIntentHandler).
+    // Provider classes are API-34+; the service is inert on older Android versions.
+    implementation("androidx.credentials:credentials:1.3.0")
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.camera:camera-core:1.4.1")
     implementation("androidx.camera:camera-camera2:1.4.1")
@@ -138,6 +142,18 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
     // UniFFI runtime for the native Rust core (com.ironvault.core bindings)
     implementation("net.java.dev.jna:jna:5.14.0@aar")
+
+    // ---- instrumented tests (androidTest) ----
+    // Compose UI tests + a real emulator run in CI (connectedDebugAndroidTest):
+    // these are what exercise Keystore, biometrics, autofill and the screens themselves.
+    androidTestImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:rules:1.6.1")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 // the vault tests run Argon2 (64 MiB each), so give the test JVM some room

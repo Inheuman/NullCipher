@@ -36,6 +36,8 @@ sealed interface Route {
     data class Edit(val id: String?) : Route
     data object Settings : Route
     data object Health : Route
+    data object Trash : Route
+    data object Duplicates : Route
     data class Kit(val firstTime: Boolean) : Route
 }
 
@@ -90,11 +92,16 @@ enum class GateAction(val title: String, val explain: String) {
         "Show authenticator codes",
         "Confirm your master password to show and copy one-time codes."
     ),
+    DISABLE_YUBI(
+        "Turn off YubiKey unlock",
+        "Confirm your master password to turn off YubiKey unlock."
+    ),
 }
 
 class VaultController(private val activity: FragmentActivity) {
     private val store = VaultStore(File(activity.filesDir, "vault.json"))
     private val skFile = File(activity.filesDir, "secretkey.bin")
+    private val yubiFile = File(activity.filesDir, "yubi.bin")
     private val prefs = activity.getSharedPreferences("ironvault_prefs", Context.MODE_PRIVATE)
     private val scope = activity.lifecycleScope
     private val handler = Handler(Looper.getMainLooper())
@@ -117,6 +124,9 @@ class VaultController(private val activity: FragmentActivity) {
     var eraseAfter by mutableIntStateOf(prefs.getInt("erase_after", 0))
     var autofillOn by mutableStateOf(prefs.getBoolean("autofill_enabled", false))
     var totpLockOn by mutableStateOf(prefs.getBoolean("totp_lock", false))
+    var trashDays by mutableIntStateOf(prefs.getInt("trash_days", 30))
+    var yubiOn by mutableStateOf(hasYubiWrap())
+        private set
 
     /** The password gate: a sensitive action waiting for the current master password. */
     var gate by mutableStateOf<GateAction?>(null)
@@ -134,6 +144,7 @@ class VaultController(private val activity: FragmentActivity) {
     var exportCsvHook: (String) -> Unit = {}
     var importCsvHook: () -> Unit = {}
     var kitHook: (String) -> Unit = {}
+    var yubiSetupHook: (ByteArray) -> Unit = {}
 
     val needsTypedSecretKey: Boolean get() = skEnabled && !skOnDevice
 
@@ -200,6 +211,13 @@ class VaultController(private val activity: FragmentActivity) {
         totpLockOn = on
         if (!on) totpUnlocked = false
         prefs.edit().putBoolean("totp_lock", on).apply()
+        pushWidget()
+    }
+
+    fun updateTrashDays(d: Int) {
+        trashDays = d
+        store.trashDays = d
+        prefs.edit().putInt("trash_days", d).apply()
     }
 
     // ---------- brute-force defence: delays after wrong passwords, optional erase ----------
@@ -300,6 +318,7 @@ class VaultController(private val activity: FragmentActivity) {
                 attemptsCleared()
                 rememberVaultIdentity()
                 entries = store.entries.toList()
+                afterVaultOpened()
                 route = Route.Kit(true)
             } catch (e: OutOfMemoryError) {
                 DeviceSecret.delete(skFile)
@@ -350,6 +369,7 @@ class VaultController(private val activity: FragmentActivity) {
                     markPasswordUnlock()
                     attemptsCleared()
                     entries = store.entries.toList()
+                    afterVaultOpened()
                     if (vaultSwapDetected()) warnAboutSwappedVault() else rememberVaultIdentity()
                     route = Route.Home
                 } else {
@@ -378,8 +398,19 @@ class VaultController(private val activity: FragmentActivity) {
         gate = null
         gateError = null
         totpUnlocked = false
+        TotpWidgetBus.clear()
+        TotpWidgetProvider.requestUpdate(activity)
         rememberVaultIdentity()
         if (store.fileExists()) route = Route.Locked
+    }
+
+    /** Shared bookkeeping after any successful unlock (purge old trash, refresh the widget). */
+    private fun afterVaultOpened() {
+        val purged = store.autoPurgeTrash()
+        entries = store.entries.toList()
+        if (purged > 0) toast("$purged old trashed item(s) were permanently deleted")
+        yubiOn = hasYubiWrap()
+        pushWidget()
     }
 
     // ---------- biometrics ----------
@@ -447,6 +478,7 @@ class VaultController(private val activity: FragmentActivity) {
                     entries = store.entries.toList()
                     errorMsg = null
                     rememberVaultIdentity()
+                    afterVaultOpened()
                     route = Route.Home
                 }
             } catch (e: Exception) {
@@ -505,19 +537,180 @@ class VaultController(private val activity: FragmentActivity) {
             }
             store.upsert(stamped)
             entries = store.entries.toList()
+            pushWidget()
             route = Route.Detail(e.id)
         } catch (x: Exception) {
             toast("Couldn't save: ${x.message}")
         }
     }
 
-    fun deleteEntry(id: String) {
+    /** Moves an entry to the trash (recoverable, auto-purged after trashDays). */
+    fun trashEntry(id: String) {
         try {
-            store.remove(id)
+            if (store.trash(id)) {
+                entries = store.entries.toList()
+                pushWidget()
+                route = Route.Home
+                toast("Moved to the trash")
+            }
+        } catch (x: Exception) {
+            toast("Couldn't move to the trash: ${x.message}")
+        }
+    }
+
+    fun restoreEntry(id: String) {
+        try {
+            if (store.restoreFromTrash(id)) {
+                entries = store.entries.toList()
+                pushWidget()
+                toast("Restored")
+            }
+        } catch (x: Exception) {
+            toast("Couldn't restore: ${x.message}")
+        }
+    }
+
+    /** PERMANENTLY deletes the given entries - no undo, no trash. */
+    fun purgeEntries(ids: List<String>) {
+        try {
+            val n = store.purge(ids)
             entries = store.entries.toList()
-            route = Route.Home
+            pushWidget()
+            if (n > 0) toast("Deleted $n item(s) for good")
         } catch (x: Exception) {
             toast("Couldn't delete: ${x.message}")
+        }
+    }
+
+    fun emptyTrash() {
+        purgeEntries(entries.filter { it.isTrashed }.map { it.id })
+    }
+
+    /** Merges duplicate entries into one (keep = the entry whose id is in [keepId]). */
+    fun mergeEntries(ids: List<String>, keepId: String) {
+        try {
+            val group = ids.mapNotNull { find(it) }
+            val merged = Duplicates.merge(group, keepId) ?: return
+            store.purge(ids)
+            store.upsert(merged)
+            entries = store.entries.toList()
+            pushWidget()
+            toast("Merged into \"${merged.title}\"")
+        } catch (x: Exception) {
+            toast("Couldn't merge: ${x.message}")
+        }
+    }
+
+    // ---------- YubiKey (second-factor unlock) ----------
+
+    /** True when a YubiKey wrap exists on this device for the CURRENT vault. */
+    fun hasYubiWrap(): Boolean = try {
+        if (!yubiFile.exists()) false
+        else {
+            val wrap = YubiKeyCrypto.YubiWrap.fromJson(yubiFile.readText())
+            wrap != null && (store.vaultId() == null || wrap.vid == store.vaultId())
+        }
+    } catch (e: Exception) {
+        false
+    }
+
+    /** The static challenge to send to the key (null = no wrap). */
+    fun yubiChallenge(): ByteArray? = try {
+        YubiKeyCrypto.YubiWrap.fromJson(yubiFile.readText())?.challenge
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Attempts the possession-factor unlock after a successful tap. */
+    fun yubiUnlock(response: ByteArray): Boolean {
+        if (!store.fileExists() || store.isUnlocked()) return false
+        val wrap = try {
+            YubiKeyCrypto.YubiWrap.fromJson(yubiFile.readText()) ?: return false
+        } catch (e: Exception) {
+            return false
+        }
+        if (wrap.vid != store.vaultId()) return false
+        val dek = YubiKeyCrypto.openWrap(wrap, response) ?: return false
+        try {
+            if (store.unlockWithDek(dek)) {
+                sessionSk = DeviceSecret.load(skFile)
+                entries = store.entries.toList()
+                errorMsg = null
+                rememberVaultIdentity()
+                afterVaultOpened()
+                route = Route.Home
+                return true
+            }
+            return false
+        } finally {
+            dek.fill(0)
+        }
+    }
+
+    fun disableYubi() {
+        yubiFile.delete()
+        File(yubiFile.path + ".tmp").delete()
+        yubiOn = false
+    }
+
+    /** Starts the setup flow: opens the YubiKey activity with a fresh random challenge. */
+    fun startYubiSetup() {
+        if (!store.isUnlocked()) {
+            toast("Unlock the vault first, then set up the YubiKey")
+            return
+        }
+        yubiSetupHook(VaultCrypto.randomBytes(32))
+    }
+
+    /** Called when the YubiKey setup activity returned. */
+    fun finishYubiSetup(ok: Boolean, digest: ByteArray?, challenge: ByteArray?) {
+        yubiOn = hasYubiWrap()
+        if (ok && digest != null && challenge != null) {
+            try {
+                val vid = store.vaultId() ?: throw IllegalStateException("no vault id")
+                val dek = store.dekCopy()
+                try {
+                    val wrap = YubiKeyCrypto.createWrap(dek, digest, vid, challenge)
+                    yubiFile.writeText(wrap.toJson())
+                } finally {
+                    dek.fill(0)
+                }
+                yubiOn = true
+                toast("YubiKey unlock enabled")
+            } catch (e: Exception) {
+                toast("Couldn't set up the YubiKey wrap: ${e.message}")
+            }
+        } else if (!ok) {
+            toast("YubiKey setup was cancelled")
+        }
+    }
+
+    // ---------- widget push ----------
+
+    /** Mirrors the live TOTP codes into the home-screen widget (cleared when locked). */
+    fun pushWidget() {
+        try {
+            val open = store.isUnlocked()
+            val rows = if (open && (!totpLockOn || totpUnlocked)) {
+                val now = System.currentTimeMillis()
+                entries.filter { !it.isTrashed && it.totpSecret.isNotBlank() }.map { e ->
+                    val period = e.totpPeriod.coerceIn(1, 3600)
+                    val expiresIn = period - ((now / 1000) % period).toInt()
+                    TotpWidgetBus.Row(
+                        entryId = e.id,
+                        title = e.title,
+                        code = Totp.codeFor(e, now) ?: "",
+                        expiresAtRealtime = SystemClock.elapsedRealtime() + expiresIn * 1000L,
+                        periodSec = period,
+                    )
+                }.filter { it.code.isNotBlank() }
+            } else {
+                emptyList()
+            }
+            TotpWidgetBus.push(open, rows)
+            TotpWidgetProvider.requestUpdate(activity)
+        } catch (e: Exception) {
+            // widget not installed / not yet bound - codes stay only in the app
         }
     }
 
@@ -624,6 +817,8 @@ class VaultController(private val activity: FragmentActivity) {
             is Route.Detail -> Route.Home
             Route.Settings -> Route.Home
             Route.Health -> Route.Home
+            Route.Trash -> Route.Home
+            Route.Duplicates -> Route.Home
             is Route.Kit -> Route.Settings
             else -> r
         }
@@ -754,6 +949,7 @@ class VaultController(private val activity: FragmentActivity) {
                 route = Route.Kit(false)
             }
             GateAction.DISABLE_BIO -> disableBio()
+            GateAction.DISABLE_YUBI -> disableYubi()
             GateAction.ERASE_ALL -> eraseAll()
             GateAction.IMPORT_BACKUP -> importHook()
             GateAction.IMPORT_CSV -> importCsvHook()
@@ -804,6 +1000,7 @@ class VaultController(private val activity: FragmentActivity) {
         clearAttachmentCache()
         lastInteraction = SystemClock.elapsedRealtime()
         store.afterSave = { rememberVaultIdentity() }
+        store.trashDays = trashDays
         handler.postDelayed(inactivityTicker, 15_000)
     }
 
@@ -912,6 +1109,8 @@ class VaultController(private val activity: FragmentActivity) {
         } catch (e: Exception) {
             // ignore
         }
+        yubiFile.delete()
+        File(yubiFile.path + ".tmp").delete()
         DeviceSecret.delete(skFile)
         prefs.edit().clear().apply()
         store.erase()
@@ -929,6 +1128,8 @@ class VaultController(private val activity: FragmentActivity) {
         autofillOn = false
         totpLockOn = false
         totpUnlocked = false
+        trashDays = 30
+        yubiOn = false
         gate = null
         gateError = null
         errorMsg = null

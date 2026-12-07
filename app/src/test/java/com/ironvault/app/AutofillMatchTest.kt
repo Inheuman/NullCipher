@@ -220,3 +220,59 @@ class AutofillMatchTest {
         assertEquals("Unlock to fill login fields", AutofillMatch.inlineChipSubtitle("   "))
     }
 }
+
+// ---- multi-URL + manual app links + trash (v2 matching) ----
+
+class AutofillMatchMultiUrlTest {
+
+    private fun entry(url: String = "", urls: List<String> = emptyList(), apps: List<String> = emptyList()) =
+        Entry(id = "e", title = "T", url = url, urls = urls, appLinks = apps)
+
+    @Test
+    fun additionalUrlsMatchWebDomains() {
+        val e = entry(url = "https://shop.example.com", urls = listOf("https://support.example.com"))
+        assertEquals(0, AutofillMatch.matchRank(e, "shop.example.com", null))
+        assertEquals(0, AutofillMatch.matchRank(e, "support.example.com", null))
+        assertEquals(1, AutofillMatch.matchRank(e, "accounts.example.com", null))
+        assertEquals(-1, AutofillMatch.matchRank(e, "example.org", null))
+        assertTrue(AutofillMatch.entryMatches(e, "support.example.com", null))
+    }
+
+    @Test
+    fun manualAppLinksMatchPackages() {
+        val e = entry(url = "https://example.com", apps = listOf("com.example.app"))
+        assertEquals(0, AutofillMatch.matchRank(e, null, "com.example.app"))
+        assertEquals(-1, AutofillMatch.matchRank(e, null, "com.other.app"))
+        // explicit androidapp:// links still work (unchanged behavior)
+        val link = entry(url = "androidapp://com.example.app")
+        assertEquals(0, AutofillMatch.matchRank(link, null, "com.example.app"))
+    }
+
+    @Test
+    fun appPackagesCollectsBothSources() {
+        val e = entry(url = "androidapp://com.a.app", urls = listOf("androidapp://com.b.app"), apps = listOf("com.c.app", "com.a.app"))
+        assertEquals(listOf("com.a.app", "com.b.app", "com.c.app"), AutofillMatch.appPackagesOf(e))
+    }
+
+    @Test
+    fun websitesCollectPrimaryAndAdditional() {
+        val e = entry(url = "https://a.org", urls = listOf("https://a.org", "https://b.org", ""))
+        assertEquals(listOf("https://a.org", "https://b.org"), AutofillMatch.websitesOf(e))
+        // distinct paths on the same host stay separate candidates (matching dedups by domain)
+        assertEquals(listOf("https://a.org", "https://a.org/x"), AutofillMatch.websitesOf(entry(url = "https://a.org", urls = listOf("https://a.org/x"))))
+    }
+
+    @Test
+    fun trashedEntriesNeverMatch() {
+        val e = entry(url = "https://example.com").copy(trashedAt = 9L)
+        assertEquals(-1, AutofillMatch.matchRank(e, "example.com", null))
+        assertEquals(-1, AutofillMatch.matchRank(e, null, "com.example.app"))
+        assertTrue(AutofillMatch.ranked(listOf(e), "example.com", null).isEmpty())
+    }
+
+    @Test
+    fun webDomainNeverMatchesAppLinkEntry() {
+        val e = entry(url = "androidapp://com.example.app")
+        assertEquals(-1, AutofillMatch.matchRank(e, "example.com", null))
+    }
+}
