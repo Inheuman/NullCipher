@@ -1,14 +1,18 @@
 package com.ironvault.app
 
 import android.content.Context
-import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNode
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Rule
@@ -29,7 +33,10 @@ import java.io.File
 class AppFlowTest {
 
     /** Wipes every piece of vault state BEFORE the activity launches (outermost rule). */
-    private class CleanSlateRule : TestRule {
+    // NOTE: must NOT be private - the public @get:Rule property below exposes this type,
+    // and Kotlin rejects "public property exposes its private-in-class type" at compile
+    // time (that exact error broke :app:compileDebugAndroidTestKotlin in CI).
+    class CleanSlateRule : TestRule {
         override fun apply(base: Statement, description: Description): Statement = object : Statement() {
             override fun evaluate() {
                 val ctx: Context = androidx.test.platform.app.InstrumentationRegistry
@@ -59,26 +66,51 @@ class AppFlowTest {
         }
     }
 
+    /**
+     * Brings a control that sits below the fold on screen before clicking it.
+     *
+     * The CI emulator is 320x640, and several screens are taller than the window:
+     * the setup screen's "Create vault" button, the kit screen's checkbox and
+     * "Continue", and the editor's "Save" all start off-screen. Clicking an
+     * off-screen node injects the touch outside the window and silently does
+     * nothing, so scroll first. Each screen can have MORE than one scrollable
+     * (the editor also has a horizontal item-kind strip), so the scrollable
+     * column is identified by a [marker] text only it contains.
+     *
+     * performScrollToNode scrolls the closest scrollable parent until the node
+     * matching [text] is inside the viewport (it is a no-op when it already is).
+     */
+    private fun scrollToText(marker: String, text: String) {
+        compose
+            .onNode(hasScrollAction() and hasAnyDescendant(hasText(marker)))
+            .performScrollToNode(hasText(text))
+    }
+
     @Test
     fun fullVaultLifecycleThroughTheRealScreens() {
         // ---- setup screen ----
         waitForText("Create your vault")
         compose.onNodeWithText("Master password").performTextInput(masterPassword)
         compose.onNodeWithText("Confirm master password").performTextInput(masterPassword)
+        scrollToText(marker = "Master password", text = "Create vault")
         compose.onNodeWithText("Create vault").performClick()
 
         // ---- emergency kit screen (Argon2 runs on a worker thread) ----
         waitForText("I've saved my Secret Key somewhere safe", timeoutMs = 60_000)
+        scrollToText(marker = "Secret Key", text = "I've saved my Secret Key somewhere safe")
         compose.onAllNodes(isToggleable()).onFirst().performClick()
+        scrollToText(marker = "I've saved my Secret Key somewhere safe", text = "Continue")
         compose.onNodeWithText("Continue").performClick()
 
-        // ---- home: add an entry ----
-        waitForText("Add item")
+        // ---- home: add an entry ("IronVault" is the home top bar title; the "+" FAB
+        //      only has a content description, no text, so wait for the title instead)
+        waitForText("IronVault")
         compose.onNodeWithContentDescription("Add item").performClick()
         compose.onNodeWithText("New item").assertIsDisplayed()
         compose.onNodeWithText("Title").performTextInput("Example Site")
         compose.onNodeWithText("Username / email").performTextInput("user@example.com")
         compose.onNodeWithText("Password").performTextInput("xK9#mQ2\$vL8@pR4!")
+        scrollToText(marker = "Title", text = "Save")
         compose.onNodeWithText("Save").performClick()
 
         // ---- detail screen shows the entry ----
@@ -97,7 +129,7 @@ class AppFlowTest {
         waitForText("Unlock")
         compose.onNodeWithText("Master password").performTextInput(masterPassword)
         compose.onNodeWithText("Unlock").performClick()
-        waitForText("Add item")
+        waitForText("IronVault")
         compose.onAllNodesWithText("Example Site").onFirst().assertIsDisplayed()
 
         // ---- trash: delete, restore ----
