@@ -2,7 +2,8 @@ package com.ironvault.app
 
 import android.app.AlarmManager
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -53,7 +54,7 @@ object TotpWidgetBus {
  * Authenticator style) and a "Locked" hint otherwise; refreshes on every vault change
  * and via an alarm timed to the next code expiry.
  */
-class TotpWidgetProvider : BroadcastReceiver() {
+class TotpWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_REFRESH = "com.ironvault.app.action.TOTP_WIDGET_REFRESH"
@@ -104,12 +105,17 @@ class TotpWidgetProvider : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        renderAll(context)
-        scheduleNextExpiry(context)
+        // super dispatches ACTION_APPWIDGET_UPDATE (and friends) to onUpdate(); custom
+        // refresh actions fall through to the direct render below.
+        super.onReceive(context, intent)
+        if (intent.action != AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
+            renderAll(context)
+            scheduleNextExpiry(context)
+        }
     }
 
     /** Called by the system when widgets are added / periodic update fires. */
-    override fun onUpdate(context: Context, appWidgetManager: android.appwidget.AppWidgetManager, appWidgetIds: IntArray) {
+    override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         renderAll(context)
         scheduleNextExpiry(context)
     }

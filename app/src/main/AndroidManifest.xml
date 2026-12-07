@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Deliberately NO INTERNET permission, so this app cannot send data anywhere.
          The camera is only used to scan 2FA setup QR codes; NFC only talks to a
@@ -71,7 +72,8 @@
             android:name=".PasskeyProviderService"
             android:exported="true"
             android:label="@string/passkey_provider_label"
-            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE"
+            tools:targetApi="34">
             <intent-filter>
                 <action android:name="android.service.credentials.CredentialProviderService" />
             </intent-filter>
@@ -84,7 +86,8 @@
             android:name=".PasskeyActivity"
             android:exported="false"
             android:screenOrientation="portrait"
-            android:theme="@style/Theme.IronVault" />
+            android:theme="@style/Theme.IronVault"
+            tools:targetApi="34" />
 
         <!-- YubiKey second-factor setup (one NFC tap; the unlock tap is handled by
              MainActivity's reader mode while the lock screen is up). -->

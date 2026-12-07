@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -197,6 +198,9 @@ class VaultAutofillService : AutofillService() {
      *
      * Returns null (never throws) on any failure so the picker flow stays available.
      */
+    @SuppressLint("RestrictedApi") // SlicedContent.getSlice is class-restricted to the library,
+    // yet the androidx.autofill Javadoc explicitly instructs autofill providers to build the
+    // inline chip exactly this way ("builder.build().getSlice()" in InlineSuggestionUi's docs).
     private fun buildInlineUnlockDataset(
         fields: AutofillParser.Fields,
         authPending: PendingIntent,

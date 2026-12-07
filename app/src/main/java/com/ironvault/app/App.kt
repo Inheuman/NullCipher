@@ -1170,8 +1170,8 @@ fun EditScreen(c: VaultController, id: String?) {
                 if (kind == Entry.KIND_NOTE) {
                     PlainField("Note", notes, { notes = it }, singleLine = false)
                 } else {
-                    PlainField(kind.usernameLabel, username, { username = it })
-                    SecretField(password, { password = it }, kind.passwordLabel)
+                    PlainField(Entry.usernameLabel(kind), username, { username = it })
+                    SecretField(password, { password = it }, Entry.passwordLabel(kind))
                     // ---- the upgraded generator ----
                     siteRule?.let { rule ->
                         val ruleDesc = buildString {

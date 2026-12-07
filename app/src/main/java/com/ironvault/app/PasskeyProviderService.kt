@@ -3,14 +3,15 @@ package com.ironvault.app
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.CancellationSignal
 import android.os.OutcomeReceiver
-import androidx.credentials.ClearCredentialException
-import androidx.credentials.CreateCredentialException
-import androidx.credentials.CreateCredentialUnknownException
-import androidx.credentials.GetCredentialException
-import androidx.credentials.GetCredentialUnknownException
-import androidx.credentials.provider.AuthenticationAction
+import androidx.annotation.RequiresApi
+import androidx.credentials.exceptions.ClearCredentialException
+import androidx.credentials.exceptions.CreateCredentialException
+import androidx.credentials.exceptions.CreateCredentialUnknownException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialUnknownException
 import androidx.credentials.provider.BeginCreateCredentialRequest
 import androidx.credentials.provider.BeginCreateCredentialResponse
 import androidx.credentials.provider.BeginCreatePublicKeyCredentialRequest
@@ -19,7 +20,7 @@ import androidx.credentials.provider.BeginGetCredentialResponse
 import androidx.credentials.provider.BeginGetPublicKeyCredentialOption
 import androidx.credentials.provider.CredentialProviderService
 import androidx.credentials.provider.CreateEntry
-import androidx.credentials.provider.PendingIntentHandler
+import androidx.credentials.provider.ProviderClearCredentialStateRequest
 import androidx.credentials.provider.PublicKeyCredentialEntry
 import java.io.File
 
@@ -38,7 +39,7 @@ import java.io.File
  * permission and the android.credentials.provider meta-data (res/xml/passkey_provider.xml);
  * the user chooses IronVault as their credential provider in system settings.
  */
-@RequiresPasskeyApi
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class PasskeyProviderService : CredentialProviderService() {
 
     companion object {
@@ -88,15 +89,14 @@ class PasskeyProviderService : CredentialProviderService() {
     override fun onBeginGetCredentialRequest(
         request: BeginGetCredentialRequest,
         cancellationSignal: CancellationSignal,
-        callback: OutcomeReceiver<BeginGetCredentialResponse, androidx.credentials.GetCredentialException>,
+        callback: OutcomeReceiver<BeginGetCredentialResponse, GetCredentialException>,
     ) {
         try {
             if (!vaultExists(this)) {
-                callback.onError(androidx.credentials.GetCredentialUnknownException("no vault"))
+                callback.onError(GetCredentialUnknownException("no vault"))
                 return
             }
             val entries = mutableListOf<PublicKeyCredentialEntry>()
-            val actions = mutableListOf<AuthenticationAction>()
             for (option in request.beginGetCredentialOptions) {
                 if (option !is BeginGetPublicKeyCredentialOption) continue
                 val rpId = try {
@@ -122,7 +122,7 @@ class PasskeyProviderService : CredentialProviderService() {
                 )
             }
             if (entries.isEmpty()) {
-                callback.onError(androidx.credentials.GetCredentialUnknownException("no matching passkey provider option"))
+                callback.onError(GetCredentialUnknownException("no matching passkey provider option"))
                 return
             }
             callback.onResult(
@@ -134,12 +134,12 @@ class PasskeyProviderService : CredentialProviderService() {
                 )
             )
         } catch (e: Exception) {
-            callback.onError(androidx.credentials.GetCredentialUnknownException(e.message ?: "passkey begin-get failed"))
+            callback.onError(GetCredentialUnknownException(e.message ?: "passkey begin-get failed"))
         }
     }
 
     override fun onClearCredentialStateRequest(
-        request: android.service.credentials.ClearCredentialStateRequest,
+        request: ProviderClearCredentialStateRequest,
         cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<Void?, ClearCredentialException>,
     ) {

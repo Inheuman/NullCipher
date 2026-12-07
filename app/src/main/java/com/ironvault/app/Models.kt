@@ -309,6 +309,20 @@ data class Entry(
         private fun normalizeKind(k: String): String =
             KINDS.firstOrNull { it.first == k }?.first ?: KIND_LOGIN
 
+        /** Kind-specific username-row label, usable without an Entry instance (the editor). */
+        fun usernameLabel(kind: String): String = when (kind) {
+            KIND_WIFI -> "Network (SSID)"
+            KIND_IDENTITY -> "Full name"
+            else -> "Username / email"
+        }
+
+        /** Kind-specific password-row label, usable without an Entry instance (the editor). */
+        fun passwordLabel(kind: String): String = when (kind) {
+            KIND_WIFI -> "Wi-Fi password"
+            KIND_SSHKEY -> "Passphrase"
+            else -> "Password"
+        }
+
         private fun readAttachments(a: JSONArray?): List<Attachment> {
             if (a == null) return emptyList()
             val out = mutableListOf<Attachment>()
@@ -345,18 +359,10 @@ data class Entry(
 
     /** Kind-specific labels for the username/password rows in the UI. */
     val usernameLabel: String
-        get() = when (kind) {
-            KIND_WIFI -> "Network (SSID)"
-            KIND_IDENTITY -> "Full name"
-            else -> "Username / email"
-        }
+        get() = Entry.usernameLabel(kind)
 
     val passwordLabel: String
-        get() = when (kind) {
-            KIND_WIFI -> "Wi-Fi password"
-            KIND_SSHKEY -> "Passphrase"
-            else -> "Password"
-        }
+        get() = Entry.passwordLabel(kind)
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)

@@ -4,8 +4,10 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -60,6 +63,9 @@ import java.security.SecureRandom
  * with ES256, user verification = the fresh vault unlock.
  */
 @OptIn(ExperimentalMaterial3Api::class)
+// The activity only ever receives its PendingIntents from PasskeyProviderService, so the
+// whole flow (and everything it calls, e.g. PendingIntentHandler) is Android 14+ only.
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class PasskeyActivity : FragmentActivity() {
 
     companion object {
@@ -179,10 +185,10 @@ class PasskeyActivity : FragmentActivity() {
     @Composable
     private fun PasskeyScreen() {
         val scope = androidx.compose.runtime.rememberCoroutineScope()
-        var working by mutableStateOf(false)
-        var error by mutableStateOf<String?>(null)
-        var choices by mutableStateOf<List<Entry>?>(null) // assertion picker (empty = no match)
-        var confirmCreate by mutableStateOf<Entry?>(null) // creation attach-target confirmation
+        var working by remember { mutableStateOf(false) }
+        var error by remember { mutableStateOf<String?>(null) }
+        var choices by remember { mutableStateOf<List<Entry>?>(null) } // assertion picker (empty = no match)
+        var confirmCreate by remember { mutableStateOf<Entry?>(null) } // creation attach-target confirmation
         val rpTitle = try {
             when {
                 createRequest != null -> WebAuthn.CreationOptions.parse(createRequest!!.requestJson).rpId
