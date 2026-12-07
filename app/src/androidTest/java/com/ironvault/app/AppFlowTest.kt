@@ -67,15 +67,40 @@ class AppFlowTest {
     }
 
     /**
+     * Waits for [text] to exist, brings it into the visible window if the screen
+     * laid it out below the fold, then asserts it is really displayed.
+     *
+     * Screens here keep off-screen rows inside a non-lazy Column(verticalScroll):
+     * those nodes STAY in the semantics tree but fail assertIsDisplayed because
+     * their bounds sit outside the window (the CI emulator ran a tiny 320x640
+     * window, the smallest an AVD can be, so this actually happened in CI).
+     * Scrolling the screen's first vertical scrollable into place fixes that and
+     * is a no-op when the node is already visible. When the text is fixed chrome
+     * like a top-bar title (not inside any scrollable) the scroll attempt fails
+     * harmlessly and is swallowed - the title is displayed regardless.
+     */
+    private fun awaitDisplayed(text: String, timeoutMs: Long = 30_000) {
+        compose.waitUntil(timeoutMillis = timeoutMs) {
+            compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+        }
+        runCatching {
+            compose.onAllNodes(hasScrollAction()).onFirst()
+                .performScrollToNode(hasText(text))
+        }
+        compose.onAllNodesWithText(text).onFirst().assertIsDisplayed()
+    }
+
+    /**
      * Brings a control that sits below the fold on screen before clicking it.
      *
-     * The CI emulator is 320x640, and several screens are taller than the window:
-     * the setup screen's "Create vault" button, the kit screen's checkbox and
-     * "Continue", and the editor's "Save" all start off-screen. Clicking an
-     * off-screen node injects the touch outside the window and silently does
-     * nothing, so scroll first. Each screen can have MORE than one scrollable
-     * (the editor also has a horizontal item-kind strip), so the scrollable
-     * column is identified by a [marker] text only it contains.
+     * Several screens are taller than the window on small devices (and the old
+     * CI emulator window was a tiny 320x640): the setup screen's "Create vault"
+     * button, the kit screen's checkbox and "Continue", and the editor's "Save"
+     * can all start off-screen. Clicking an off-screen node injects the touch
+     * outside the window and silently does nothing, so scroll first. Each screen
+     * can have MORE than one scrollable (the editor also has a horizontal
+     * item-kind strip), so the scrollable column is identified by a [marker]
+     * text only it contains.
      *
      * performScrollToNode scrolls the closest scrollable parent until the node
      * matching [text] is inside the viewport (it is a no-op when it already is).
@@ -95,7 +120,7 @@ class AppFlowTest {
         scrollToText(marker = "Master password", text = "Create vault")
         compose.onNodeWithText("Create vault").performClick()
 
-        // ---- emergency kit screen (Argon2 runs on a worker thread; on the 2-core CI
+        // ---- emergency kit screen (Argon2 runs on a worker thread; on the CI
         //      emulator pure-Kotlin Argon2id (64 MiB x 3) plus the first Keystore
         //      generation can take well over a minute, so allow a wide margin) ----
         waitForText("I've saved my Secret Key somewhere safe", timeoutMs = 120_000)
@@ -108,7 +133,7 @@ class AppFlowTest {
         //      only has a content description, no text, so wait for the title instead)
         waitForText("IronVault")
         compose.onNodeWithContentDescription("Add item").performClick()
-        compose.onNodeWithText("New item").assertIsDisplayed()
+        awaitDisplayed("New item")
         compose.onNodeWithText("Title").performTextInput("Example Site")
         compose.onNodeWithText("Username / email").performTextInput("user@example.com")
         compose.onNodeWithText("Password").performTextInput("xK9#mQ2\$vL8@pR4!")
@@ -116,12 +141,12 @@ class AppFlowTest {
         compose.onNodeWithText("Save").performClick()
 
         // ---- detail screen shows the entry ----
-        compose.onAllNodesWithText("Example Site").onFirst().assertIsDisplayed()
+        awaitDisplayed("Example Site")
         compose.onNodeWithContentDescription("Back").performClick()
 
         // ---- home list + filter chips ----
         waitForText("IronVault")
-        compose.onAllNodesWithText("Example Site").onFirst().assertIsDisplayed()
+        awaitDisplayed("Example Site")
         compose.onNodeWithText("Favourites").performClick()
         waitForText("No matches.")
         compose.onNodeWithText("Favourites").performClick()
@@ -132,7 +157,7 @@ class AppFlowTest {
         compose.onNodeWithText("Master password").performTextInput(masterPassword)
         compose.onNodeWithText("Unlock").performClick()
         waitForText("IronVault")
-        compose.onAllNodesWithText("Example Site").onFirst().assertIsDisplayed()
+        awaitDisplayed("Example Site")
 
         // ---- trash: delete, restore ----
         compose.onAllNodesWithText("Example Site").onFirst().performClick()
@@ -141,10 +166,10 @@ class AppFlowTest {
         // the deleted entry is now only in the trash (badge on the home screen)
         compose.onNodeWithContentDescription("Trash").performClick()
         waitForText("Empty trash")
-        compose.onAllNodesWithText("Example Site").onFirst().assertIsDisplayed()
+        awaitDisplayed("Example Site")
         compose.onNodeWithText("Restore").performClick()
         compose.onNodeWithContentDescription("Back").performClick()
         waitForText("IronVault")
-        compose.onAllNodesWithText("Example Site").onFirst().assertIsDisplayed()
+        awaitDisplayed("Example Site")
     }
 }

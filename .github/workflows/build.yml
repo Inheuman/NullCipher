@@ -90,6 +90,14 @@ jobs:
           api-level: 34
           target: google_apis
           arch: x86_64
+          # Real-phone hardware profile (1080x2340 @ 420dpi). Without it the AVD gets
+          # the default 320x640@mdpi skin, where several screens keep rows laid out
+          # below the fold and the UI flow test's assertIsDisplayed fails on nodes
+          # that exist but sit outside the window ("The component is not displayed!").
+          profile: pixel_5
+          # 4 guest vCPUs keep the pure-Kotlin Argon2id + Compose rendering from
+          # starving on the 4-vCPU runner (default is 2, shared with Gradle).
+          cores: 4
           force-avd-creation: false
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
