@@ -95,8 +95,10 @@ class AppFlowTest {
         scrollToText(marker = "Master password", text = "Create vault")
         compose.onNodeWithText("Create vault").performClick()
 
-        // ---- emergency kit screen (Argon2 runs on a worker thread) ----
-        waitForText("I've saved my Secret Key somewhere safe", timeoutMs = 60_000)
+        // ---- emergency kit screen (Argon2 runs on a worker thread; on the 2-core CI
+        //      emulator pure-Kotlin Argon2id (64 MiB x 3) plus the first Keystore
+        //      generation can take well over a minute, so allow a wide margin) ----
+        waitForText("I've saved my Secret Key somewhere safe", timeoutMs = 120_000)
         scrollToText(marker = "Secret Key", text = "I've saved my Secret Key somewhere safe")
         compose.onAllNodes(isToggleable()).onFirst().performClick()
         scrollToText(marker = "I've saved my Secret Key somewhere safe", text = "Continue")

@@ -1,11 +1,13 @@
 package com.ironvault.app
 
+import androidx.biometric.BiometricManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -75,8 +77,18 @@ class VaultStoreDeviceTest {
 
     @Test
     fun biometricKeyCanBeCreatedAndDeleted() {
-        // creating the biometric-bound key does not need a fingerprint; using it does,
-        // which the UI flows cover manually
+        // AndroidKeyStore refuses to GENERATE a per-use-auth biometric key when no strong
+        // biometric is enrolled (enforced since API 30, see AndroidKeyStoreKeyGeneratorSpi
+        // engineInit: "At least one biometric must be enrolled..."). CI emulators have no
+        // fingerprint/face enrolled, so this only runs where the feature actually exists:
+        // a real device (or an emulator with an enrolled biometric). The prompt/decrypt
+        // side is covered by the manual UI flows.
+        val canAuth = BiometricManager.from(ctx)
+            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        assumeTrue(
+            "needs an enrolled strong biometric (canAuthenticate=$canAuth)",
+            canAuth == BiometricManager.BIOMETRIC_SUCCESS
+        )
         BioKeys.createKey()
         BioKeys.delete()
     }

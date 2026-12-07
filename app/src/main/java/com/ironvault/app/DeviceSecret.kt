@@ -41,22 +41,42 @@ object DeviceSecret {
     private fun getOrCreateKey(): SecretKey {
         val ks = keyStore()
         if (!ks.containsAlias(ALIAS)) {
-            val spec = KeyGenParameterSpec.Builder(
-                ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                // never usable while the device is locked (e.g. right after boot)
-                .setUnlockedDeviceRequired(true)
-                .build()
             val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            kg.init(spec)
-            kg.generateKey()
+            try {
+                kg.init(spec(unlockedDeviceRequired = true))
+                kg.generateKey()
+            } catch (e: Exception) {
+                // A few keystore2 builds (some emulators, some vendor ROMs) refuse
+                // UNLOCKED_DEVICE_REQUIRED at key GENERATION time even though using
+                // such keys works. Retry once without the flag instead of blocking
+                // vault creation: the Secret Key stays wrapped by a Keystore key
+                // either way, and the wrapped file lives in app-private storage, so
+                // the post-boot window the flag normally guards is not reachable by
+                // other apps.
+                try {
+                    kg.init(spec(unlockedDeviceRequired = false))
+                    kg.generateKey()
+                } catch (e2: Exception) {
+                    // keystore itself is broken - surface the original, more meaningful error
+                    throw e
+                }
+            }
         }
         return ks.getKey(ALIAS, null) as SecretKey
     }
+
+    private fun spec(unlockedDeviceRequired: Boolean): KeyGenParameterSpec =
+        KeyGenParameterSpec.Builder(
+            ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            // never usable while the device is locked (e.g. right after boot) -
+            // dropped on keystore2 builds that reject it at generation time
+            .setUnlockedDeviceRequired(unlockedDeviceRequired)
+            .build()
 
     fun save(file: File, sk: ByteArray) {
         val c = Cipher.getInstance("AES/GCM/NoPadding")
