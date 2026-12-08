@@ -354,13 +354,22 @@ class VaultStoreTest {
         f.writeText(j.toString())
         assertFalse("data sealed with rev N must not open under rev N+1", VaultStore(f).unlock(pw, sk))
 
-        // rolling the header rev back too would let the old data open - which is why the app
-        // ALSO remembers vid+rev outside the file (prefs) and warns on mismatch
+        // rolling the header rev back too creates a NON-ATOMIC file state: data + rev come
+        // from the older save, but the key-commitment tag (batch 3) still belongs to the
+        // newer one. The commitment check refuses that splice BEFORE the GCM open - the
+        // Rust core refuses the exact same state (vault.rs open_data_blob).
         j.put("rev", rev1)
         f.writeText(j.toString())
-        val rolled = VaultStore(f)
-        assertTrue(rolled.unlock(pw, sk))
-        assertEquals("rev N kept the old entry list", listOf("Mail"), rolled.entries.map { it.title })
+        assertFalse("a spliced data+rev rollback must fail the commitment-tag check", VaultStore(f).unlock(pw, sk))
+
+        // a FULL rollback - every header field taken from the older save, i.e. restoring
+        // an old backup - is a consistent file again and still opens. Availability stays
+        // with the user: RollbackGuard's prefs copy of (vid, rev) is what warns about a
+        // rolled-back vault, not a lockout.
+        f.writeText(snap1.toString())
+        val restored = VaultStore(f)
+        assertTrue("a fully consistent older file (backup restore) still opens", restored.unlock(pw, sk))
+        assertEquals("rev N kept the old entry list", listOf("Mail"), restored.entries.map { it.title })
     }
 
     @Test
