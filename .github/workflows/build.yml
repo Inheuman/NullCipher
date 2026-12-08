@@ -133,6 +133,19 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # the generated Kotlin bindings must always match the Rust API: regenerate and
+      # fail when someone changed the FFI without re-running the generator
+      - name: UniFFI bindings are up to date
+        run: |
+          cargo build --release --features bindgen --locked
+          cargo run -q --features bindgen --bin uniffi-bindgen -- \
+            generate --library target/release/libironvault_core.so \
+            --language kotlin --out-dir bindings/kotlin
+          git diff --exit-code -- bindings/kotlin || {
+            echo "::error::UniFFI Kotlin bindings are stale - re-run tools/run_bindings_smoke.sh (or the generate step) and also refresh app/src/main/java/com/ironvault/core/ironvault_core.kt"
+            exit 1
+          }
+
       # runs the golden-vector suite: every vector in vectors/golden.json was produced
       # by the Kotlin implementation, and the committed vectors/rust_sealed.json must
       # be reproduced byte-for-byte - this is the Kotlin<->Rust equivalence gate

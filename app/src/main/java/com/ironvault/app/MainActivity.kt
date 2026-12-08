@@ -190,6 +190,18 @@ class MainActivity : FragmentActivity() {
         if (::c.isInitialized) c.onUserInteraction()
     }
 
+    /**
+     * Process-death scrub (batch 3): when the system is about to kill us and memory
+     * goes away, drop everything unlockable first - the vault lock zeroizes the
+     * native key and the decrypted entries; the clipboard cache dies with the task.
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::c.isInitialized && level >= TRIM_MEMORY_COMPLETE && !c.suppressLock) {
+            if (c.route != Route.Locked) c.lock()
+        }
+    }
+
     // The vault locks the moment you leave the app, and after the configured
     // number of minutes without any interaction.
     override fun onStop() {

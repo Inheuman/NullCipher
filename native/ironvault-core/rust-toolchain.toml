@@ -1,0 +1,6 @@
+# Pin the toolchain channel for every build (host tests, cargo-ndk Android builds,
+# CI). For fully reproducible releases, replace "stable" with an exact version, e.g.
+# "1.83.0" - the core deliberately sticks to conservative, widely available Rust.
+[toolchain]
+channel = "stable"
+profile = "minimal"

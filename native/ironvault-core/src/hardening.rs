@@ -29,16 +29,44 @@
 //!      process makes far too many syscalls to enumerate safely, and every one of the
 //!      denied calls is useless to a legitimate app. Best-effort: a kernel that refuses
 //!      the filter costs us the defence, not the app.
+//!   7. **`mlockall(MCL_CURRENT | MCL_FUTURE)`** - best-effort pinning of the whole
+//!      address space, so key material can never reach swap even through a buffer we
+//!      do not explicitly [`LockedBuf`]-protect. Android's `RLIMIT_MEMLOCK` is small,
+//!      so a failure is ignored (the per-buffer mlocks still apply where they fit).
+//!   8. **`FencedBuf` mprotect read-fencing** - a mapping that is `PROT_NONE` except
+//!      during an explicit access window (`with_access` flips it to readable/writable
+//!      for exactly the duration of the closure and back). Used by [`ShardedKey`] as
+//!      the recombination buffer: the assembled vault key exists in a readable page
+//!      only while a crypto call is actually running.
+//!   9. **`ShardedKey` XOR sharding** - the vault key is split into two XOR shards held
+//!      in independent `LockedBuf`s; no single memory object ever holds the whole key
+//!      at rest. Recombination happens inside a [`FencedBuf`]. A single out-of-bounds
+//!      read or one hijacked buffer can no longer reconstruct the key.
+//!   10. **`IntegrityWatch` tamper watchdog** - a background thread re-derives an
+//!       HMAC-SHA256 tag over the sharded key every few seconds with a one-time random
+//!       MAC key of its own, compares it constant-time against the tag computed when
+//!       the key was armed, and checks via `mincore(2)` that the shard pages are still
+//!       resident (mlocked pages must never leave RAM). Any mismatch poisons the
+//!       process state: the next vault operation wipes the key and refuses.
 //!
-//! `harden_process()` (exported over FFI as `hardenProcess`) applies 1 + 2 + 6 once per
-//! process; the app calls it right after loading the native library. `LockedBuf` is
-//! used by the vault for the DEK.
+//! `harden_process()` (exported over FFI as `hardenProcess`) applies 1 + 2 + 6 + 7
+//! once per process; the app calls it right after loading the native library.
+//! `LockedBuf`, `ShardedKey` and `IntegrityWatch` are used by the vault for the DEK.
 
 // The one module allowed to touch unsafe: the audited syscall layer above.
 #![allow(unsafe_code)]
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::rng;
+
+type HmacSha256 = Hmac<Sha256>;
 
 static HARDENED: AtomicBool = AtomicBool::new(false);
 
@@ -134,7 +162,14 @@ pub fn harden() -> bool {
             libc::setrlimit(rlimit_memlock, &lim);
         }
 
-        // 4) Seccomp deny-list: the exploit-class syscalls return EPERM from now on.
+        // 4) Best-effort whole-address-space pinning: MCL_CURRENT pins what is mapped
+        //    now, MCL_FUTURE pins every later mapping. An app process usually cannot
+        //    raise RLIMIT_MEMLOCK far, so this frequently only partially succeeds - the
+        //    per-buffer mlock in LockedBuf remains the real guarantee, this is the net
+        //    underneath it.
+        libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
+
+        // 5) Seccomp deny-list: the exploit-class syscalls return EPERM from now on.
         install_seccomp_deny_list();
     }
     true
@@ -341,6 +376,18 @@ impl LockedBuf {
         matches!(self.backend, Backend::Memfd { .. })
     }
 
+    /// `mincore(2)` audit: `Some(true)` when every page of this buffer is resident in
+    /// RAM (which an mlock'ed buffer must be), `Some(false)` when at least one page
+    /// left RAM (a tamper signal for the watchdog), `None` when the kernel refused the
+    /// check (defence degrades, never fails the buffer).
+    pub fn is_resident(&self) -> Option<bool> {
+        let (ptr, len) = self.raw_parts()?;
+        if len == 0 || ptr.is_null() {
+            return Some(true);
+        }
+        pages_all_resident(ptr, len)
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         match self.raw_parts() {
             Some((ptr, len)) if !ptr.is_null() && len > 0 => unsafe {
@@ -420,4 +467,378 @@ impl Drop for LockedBuf {
 #[uniffi::export]
 pub fn harden_process() -> bool {
     harden()
+}
+
+// ---------------- residency audit (mincore) ----------------
+
+/// `mincore(2)` over `[ptr, ptr+len)`: `Some(true)` = every page resident, `Some(false)`
+/// = at least one page swapped out / not present, `None` = kernel refused (unsupported
+/// filesystem mapping, seccomp policy). Page-aligned internally.
+pub fn pages_all_resident(ptr: *const u8, len: usize) -> Option<bool> {
+    if ptr.is_null() || len == 0 {
+        return Some(true);
+    }
+    const PAGE: usize = 4096; // aarch64 + x86_64 Android page size
+    let start = (ptr as usize) & !(PAGE - 1);
+    let end = (ptr as usize + len + PAGE - 1) & !(PAGE - 1);
+    let span = end - start;
+    let npages = span / PAGE;
+    let mut vec = vec![0u8; npages];
+    let ok = unsafe { libc::mincore(start as *mut libc::c_void, span, vec.as_mut_ptr()) };
+    if ok != 0 {
+        return None;
+    }
+    // bit 0 of each byte is the "page is resident" flag
+    Some(vec.iter().all(|b| b & 1 == 1))
+}
+
+// ---------------- FencedBuf: mprotect read-fencing ----------------
+
+/// A `PROT_NONE`-by-default anonymous mapping. The pages are unreadable AND unwritable
+/// until [`FencedBuf::with_access`] flips them to `PROT_READ | PROT_WRITE` for exactly
+/// the duration of the closure and flips them back - so a hijacked process (or an
+/// out-of-bounds read elsewhere in it) reads a fault, never the assembled key.
+///
+/// MADV_DONTDUMP is set on the mapping, and wiping happens inside the final access
+/// window before the pages are unmapped. Fencing is best-effort by construction: a
+/// ROOT attacker can simply re-`mprotect` the range; against everyone else (other
+/// apps, injected code running without the syscall-free fast path, exploit chains
+/// that do not expect the fault) it turns the assembled key into a SIGSEGV.
+pub struct FencedBuf {
+    map: *mut u8,
+    len: usize,
+}
+
+// The map pointer never crosses threads: FencedBuf is created and consumed inside one
+// scope (see ShardedKey::with_key).
+unsafe impl Send for FencedBuf {}
+
+impl FencedBuf {
+    /// A fenced buffer of `n` zero bytes. Falls back gracefully: every syscall failure
+    /// keeps the buffer functional but unfenced (access without protection).
+    pub fn new(n: usize) -> Self {
+        if n == 0 {
+            return Self {
+                map: std::ptr::null_mut(),
+                len: 0,
+            };
+        }
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                n,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            return Self {
+                map: std::ptr::null_mut(),
+                len: 0,
+            };
+        }
+        unsafe { libc::madvise(map, n, MADV_DONTDUMP) };
+        Self {
+            map: map.cast(),
+            len: n,
+        }
+    }
+
+    fn set_access(&self, prot: libc::c_int) -> bool {
+        if self.map.is_null() || self.len == 0 {
+            return true; // unfenced fallback: nothing to flip, access is trivially "on"
+        }
+        unsafe { libc::mprotect(self.map.cast(), self.len, prot) == 0 }
+    }
+
+    /// The one door in: flips the pages readable/writable, runs `f`, wipes the pages,
+    /// flips them back to PROT_NONE. The wipe runs even when `f` panics (it is a plain
+    /// sequential call, and wiping before the mprotect-down costs nothing extra).
+    pub fn with_access<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        if self.map.is_null() || self.len == 0 {
+            // No mapping available: run against a zeroizing heap buffer instead. The
+            // fencing guarantee is lost, the zeroization guarantee is not.
+            let mut fallback = Zeroizing::new(vec![0u8; self.len.max(1)]);
+            fallback.truncate(self.len);
+            let r = f(fallback.as_mut_slice());
+            fallback.zeroize();
+            return r;
+        }
+        let opened = self.set_access(libc::PROT_READ | libc::PROT_WRITE);
+        let slice = if opened {
+            unsafe { std::slice::from_raw_parts_mut(self.map, self.len) }
+        } else {
+            // mprotect refused (rare kernel policy): fence is lost, fall back to the
+            // caller getting zeros instead of the buffer (defence over function).
+            let mut scratch = Zeroizing::new(vec![0u8; self.len]);
+            let r = f(scratch.as_mut_slice());
+            scratch.zeroize();
+            self.set_access(libc::PROT_NONE);
+            return r;
+        };
+        let r = f(slice);
+        // wipe inside the window, then close it
+        for b in slice.iter_mut() {
+            *b = 0;
+        }
+        self.set_access(libc::PROT_NONE);
+        r
+    }
+
+    #[allow(dead_code)] // part of the buffer API shape; unused inside the core today
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for FencedBuf {
+    fn drop(&mut self) {
+        if self.map.is_null() || self.len == 0 {
+            return;
+        }
+        // Wipe (needs the window open one last time), then unmap.
+        if self.set_access(libc::PROT_READ | libc::PROT_WRITE) {
+            unsafe {
+                std::ptr::write_bytes(self.map, 0, self.len);
+            }
+        }
+        unsafe { libc::munmap(self.map.cast(), self.len) };
+        self.map = std::ptr::null_mut();
+        self.len = 0;
+    }
+}
+
+// ---------------- ShardedKey: XOR-split key storage ----------------
+
+/// Number of XOR shards (2 shards = the key exists whole only in the fenced window).
+const SHARD_COUNT: usize = 2;
+/// Sanity ceiling for a sharded secret (the vault key is 32 bytes; this leaves room
+/// for future key material without letting a misuse turn this into a data store).
+const SHARDED_MAX: usize = 64 * 1024;
+
+/// The vault key, stored as two independent XOR shards in separate `LockedBuf`s. No
+/// single memory object ever contains the whole key at rest; the only place the
+/// assembled key exists is the [`FencedBuf`] recombination window inside
+/// [`ShardedKey::with_key`], which is mapped `PROT_NONE` outside that window.
+///
+/// `with_key` may be called from several threads concurrently: shards are read-only
+/// after construction (memfd backend) and every call gets its own fence.
+pub struct ShardedKey {
+    shards: Vec<LockedBuf>,
+    len: usize,
+}
+
+impl ShardedKey {
+    /// Consumes the key bytes. The input is zeroized immediately; the shards hold
+    /// independent random halves afterwards.
+    pub fn from_vec(mut v: Vec<u8>) -> Self {
+        let len = v.len();
+        if len == 0 || len > SHARDED_MAX {
+            // degenerate: keep a single (still locked) shard holding the value
+            let mut empty = ShardedKey {
+                shards: Vec::new(),
+                len: 0,
+            };
+            empty
+                .shards
+                .push(LockedBuf::from_vec(std::mem::take(&mut v)));
+            empty.len = len;
+            return empty;
+        }
+        let mut shards: Vec<LockedBuf> = Vec::with_capacity(SHARD_COUNT);
+        for _ in 0..(SHARD_COUNT - 1) {
+            let mut r = vec![0u8; len];
+            if rng::fill(&mut r).is_err() {
+                // RNG failure: a shard of zeros degrades sharding to plain storage
+                // (still mlocked + zeroized) instead of producing a wrong key.
+                r.zeroize();
+                r = vec![0u8; len];
+            }
+            for i in 0..len {
+                v[i] ^= r[i];
+            }
+            shards.push(LockedBuf::from_vec(r));
+        }
+        shards.push(LockedBuf::from_vec(v));
+        Self { shards, len }
+    }
+
+    /// Runs `f` with the assembled key inside a fenced access window. The key exists
+    /// readable ONLY for the duration of `f`, in a `PROT_NONE`-outside mapping, and is
+    /// wiped before the window closes.
+    pub fn with_key<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let mut fence = FencedBuf::new(self.len);
+        fence.with_access(|joined| {
+            for shard in &self.shards {
+                let sb = shard.as_slice();
+                for i in 0..self.len {
+                    joined[i] ^= sb[i];
+                }
+            }
+            f(&joined[..])
+        })
+    }
+
+    /// Wipes every shard (key becomes all-zero garbage; used on tamper detection and
+    /// lock). Needs `&mut` because wiping may go through the memfd write side and
+    /// reset the buffer state.
+    pub fn scrub(&mut self) {
+        for shard in self.shards.iter_mut() {
+            shard.wipe();
+        }
+        self.shards.clear();
+        self.len = 0;
+    }
+
+    /// `mincore(2)` audit over every shard: `true` when all pages of all shards are
+    /// still resident in RAM (kernel refusing the check counts as resident - the
+    /// defence degrades instead of false-alarming).
+    pub fn shards_resident(&self) -> bool {
+        self.shards.iter().all(|s| s.is_resident().unwrap_or(true))
+    }
+
+    #[allow(dead_code)] // part of the key API shape; unused inside the core today
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+// ---------------- IntegrityWatch: key tamper watchdog ----------------
+
+/// What the watchdog armed on. Held in a global so the background thread can reach the
+/// sharded key without sharing the vault's `Mutex` (it only takes `&`, so the two
+/// never contend for a lock - the `Weak` also means a dropped vault auto-disarms).
+struct WatchTarget {
+    key: Weak<ShardedKey>,
+    /// HMAC-SHA256(watch_mac_key, key) computed when the key was armed.
+    expected: [u8; 32],
+    /// One-time random MAC key for the tag, itself held in a LockedBuf.
+    mac_key: LockedBuf,
+}
+
+static WATCH: Mutex<Option<WatchTarget>> = Mutex::new(None);
+static POISONED: AtomicBool = AtomicBool::new(false);
+static WATCH_THREAD: AtomicBool = AtomicBool::new(false);
+
+/// How often the watchdog re-verifies the key tag / residency.
+const WATCH_INTERVAL: Duration = Duration::from_secs(3);
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut mac = match <HmacSha256 as Mac>::new_from_slice(key) {
+        Ok(m) => m,
+        Err(_) => unreachable!("HMAC accepts any key length"),
+    };
+    mac.update(msg);
+    let out = mac.finalize().into_bytes();
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&out);
+    tag
+}
+
+/// Arms the tamper watchdog on a sharded vault key: snapshots an HMAC tag of the
+/// key with a fresh random MAC key and (re)starts the background verification loop.
+/// Best-effort: an RNG failure leaves the watchdog disarmed instead of arming on
+/// garbage.
+pub fn arm_watch(target: &Arc<ShardedKey>) {
+    let mut mk = vec![0u8; 32];
+    if rng::fill(&mut mk).is_err() {
+        return; // cannot build a trustworthy tag - keep the watchdog off
+    }
+    let tag = target.with_key(|k| hmac_sha256(&mk, k));
+    // The MAC key is a secret: from here on it lives in a LockedBuf (the heap copy is
+    // zeroized on the move). The TAG itself is a MAC of a secret under a secret - it
+    // may sit in plain statics.
+    let mac_key = LockedBuf::from_vec(mk);
+    {
+        let mut w = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+        *w = Some(WatchTarget {
+            key: Arc::downgrade(target),
+            expected: tag,
+            mac_key,
+        });
+    }
+    spawn_watch_thread();
+    // re-check immediately: a tamper that happened before arming must not wait 3 s
+    verify_watch();
+}
+
+/// Disarms the watchdog (vault locked / key dropped).
+pub fn disarm_watch() {
+    let mut w = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+    *w = None;
+}
+
+/// One verification pass. Returns the result; poisons the global state on mismatch.
+pub fn verify_watch() -> bool {
+    let (armed, ok) = {
+        let mut w = WATCH.lock().unwrap_or_else(|p| p.into_inner());
+        match w.as_mut() {
+            None => (false, true), // not armed - nothing to be poisoned about
+            Some(target) => {
+                let Some(key) = target.key.upgrade() else {
+                    // vault dropped its key without disarming: treat as clean, disarm
+                    *w = None;
+                    return true;
+                };
+                let mut mac_key = Zeroizing::new(vec![0u8; target.mac_key.len()]);
+                mac_key.copy_from_slice(target.mac_key.as_slice());
+                let expected = target.expected;
+                let tag_ok = key
+                    .with_key(|k| bool::from(hmac_sha256(&mac_key, k).as_slice().ct_eq(&expected)));
+                // residency: mlocked pages must still be in RAM
+                let resident = key.shards_resident();
+                (true, tag_ok && resident)
+            }
+        }
+    };
+    if armed && !ok {
+        POISONED.store(true, Ordering::SeqCst);
+    }
+    ok
+}
+
+/// True once the watchdog observed ANY integrity failure (tag mismatch or a locked
+/// page leaving RAM). Sticky until [`reset_poison`].
+pub fn is_poisoned() -> bool {
+    POISONED.load(Ordering::SeqCst)
+}
+
+/// True when a key is currently being watched (the vault is unlocked).
+pub fn watch_armed() -> bool {
+    WATCH.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+}
+
+/// Clears the poison flag (used by tests and by `integrityStatus` after the vault
+/// already wiped and refused).
+pub fn reset_poison() {
+    POISONED.store(false, Ordering::SeqCst);
+}
+
+fn spawn_watch_thread() {
+    if WATCH_THREAD.swap(true, Ordering::SeqCst) {
+        return; // the loop is already running; it follows the WATCH state live
+    }
+    std::thread::Builder::new()
+        .name("ironvault-integrity-watch".to_string())
+        .spawn(|| loop {
+            std::thread::sleep(WATCH_INTERVAL);
+            // Runs forever for the life of the process: it is a two-atomic-op loop
+            // when disarmed, and `verify_watch` no-ops (or auto-disarms on a dropped
+            // Weak) when nothing is armed.
+            verify_watch();
+        })
+        .map(|_| ())
+        .unwrap_or(()); // thread spawn failed - the watchdog is off, vault still works
 }

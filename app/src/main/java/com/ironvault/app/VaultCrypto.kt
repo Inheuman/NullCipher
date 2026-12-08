@@ -74,4 +74,35 @@ object VaultCrypto {
         c.updateAAD(aad)
         return c.doFinal(blob, NONCE_LEN, blob.size - NONCE_LEN)
     }
+
+    // ---- key-commitment tag (batch 3) ----
+    // AES-GCM does not commit to its KEY; the decoy layer additionally stores an
+    // HMAC commitment tag (verified BEFORE the GCM open) so a transplanted blob or a
+    // key-substitution attempt fails fast. Byte-for-byte identical to the Rust core:
+    //   k_c   = HMAC-SHA256(key, "ironvault:v3:commit:data")
+    //   ctag  = HMAC-SHA256(k_c, aad || nonce || ciphertext+tag)
+
+    private const val COMMIT_DATA_CTX = "ironvault:v3:commit:data"
+
+    private fun hmac(key: ByteArray, msg: ByteArray): ByteArray {
+        val m = Mac.getInstance("HmacSHA256")
+        m.init(SecretKeySpec(key, "HmacSHA256"))
+        return m.doFinal(msg)
+    }
+
+    /** The commitment tag the Kotlin reference path writes next to a decoy data blob. */
+    fun commitTag(key: ByteArray, aad: ByteArray, blob: ByteArray): ByteArray {
+        val kC = hmac(key, COMMIT_DATA_CTX.toByteArray(Charsets.UTF_8))
+        val msg = aad + blob
+        return hmac(kC, msg)
+    }
+
+    /** Constant-time commitment-tag comparison (subtle-equivalent). */
+    fun commitTagMatches(key: ByteArray, aad: ByteArray, blob: ByteArray, tag: ByteArray): Boolean {
+        if (tag.size != 32) return false
+        val expected = commitTag(key, aad, blob)
+        var diff = 0
+        for (i in 0 until 32) diff = diff or (expected[i].toInt() xor tag[i].toInt())
+        return diff == 0
+    }
 }

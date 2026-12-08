@@ -176,20 +176,73 @@ class VaultController(private val activity: FragmentActivity) {
     /** Shake-to-panic: lock + wipe clipboard + close the app when the phone is shaken hard. */
     var panicShakeOn by mutableStateOf(prefs.getBoolean("panic_shake", true))
 
+    /**
+     * In-app secure keyboard (batch 3): the master password is typed into a
+     * self-drawn key grid into a char buffer - no third-party IME ever sees a
+     * keystroke of it.
+     */
+    var secureKeyboardOn by mutableStateOf(prefs.getBoolean("secure_kb", true))
+
+    /** Lock the vault the moment the screen goes off (cold-boot defence, batch 3). */
+    var lockScreenOffOn by mutableStateOf(prefs.getBoolean("lock_screen_off", true))
+
+    /** Set when the pinned app signature no longer matches (tampered/re-signed build). */
+    var signatureChanged by mutableStateOf(false)
+        private set
+
     fun refreshEnvWatch() {
-        envWarnings = EnvWatch.report(activity).warnings(paranoidOn)
+        val base = EnvWatch.report(activity).warnings(paranoidOn)
+        val posture = Posture.probe(activity).warnings()
+        val overlays = Posture.overlayAppCount(activity)
+        val overlayWarn = if (overlays > 0) {
+            listOf(
+                "$overlays installed app(s) can draw over other apps - they could fake or " +
+                    "capture what you tap. Uninstall the ones you do not explicitly trust."
+            )
+        } else {
+            emptyList()
+        }
+        envWarnings = base + posture + overlayWarn + RuntimeIntegrity.check()
     }
 
     fun updateParanoidEnv(on: Boolean) {
         paranoidOn = on
         prefs.edit().putBoolean("paranoid_env", on).apply()
+        HardenedPrefs.save(activity, prefs)
         refreshEnvWatch()
     }
 
     fun updatePanicShake(on: Boolean) {
         panicShakeOn = on
         prefs.edit().putBoolean("panic_shake", on).apply()
+        HardenedPrefs.save(activity, prefs)
     }
+
+    fun updateSecureKeyboard(on: Boolean) {
+        secureKeyboardOn = on
+        prefs.edit().putBoolean("secure_kb", on).apply()
+        HardenedPrefs.save(activity, prefs)
+    }
+
+    fun updateLockScreenOff(on: Boolean) {
+        lockScreenOffOn = on
+        prefs.edit().putBoolean("lock_screen_off", on).apply()
+        HardenedPrefs.save(activity, prefs)
+    }
+
+    // ---------- batch-3 status accessors (Settings screen) ----------
+
+    /** Key-tamper watchdog status right now: "off" | "ok" | "poisoned". */
+    fun integrityNow(): String = store.integrityStatus()
+
+    /** Epoch rotation count of the active layer. */
+    fun epochNow(): Int = store.epoch()
+
+    /** Audit-chain verdict: true (holds), false (broken), null (no chain / not native). */
+    fun auditNow(): Boolean? = store.auditChainOk()
+
+    /** True when the installed build declares no network permission. */
+    fun airGapIntact(): Boolean = AirGap.checkInstalled(activity).isEmpty()
 
     /** Set while a system file picker is open, so the vault doesn't lock itself. */
     var suppressLock = false
@@ -239,32 +292,38 @@ class VaultController(private val activity: FragmentActivity) {
     fun updatePrivateKeyboard(on: Boolean) {
         privateKeyboard = on
         prefs.edit().putBoolean("private_kb", on).apply()
+        HardenedPrefs.save(activity, prefs)
     }
 
     fun updatePwDays(d: Int) {
         pwDays = d
         prefs.edit().putInt("pw_days", d).apply()
+        HardenedPrefs.save(activity, prefs)
     }
 
     fun updateInactivityMin(m: Int) {
         inactivityMin = m
         prefs.edit().putInt("inactivity_min", m).apply()
+        HardenedPrefs.save(activity, prefs)
     }
 
     fun updateEraseAfter(n: Int) {
         eraseAfter = n
         prefs.edit().putInt("erase_after", n).apply()
+        HardenedPrefs.save(activity, prefs)
     }
 
     fun updateAutofill(on: Boolean) {
         autofillOn = on
         prefs.edit().putBoolean("autofill_enabled", on).apply()
+        HardenedPrefs.save(activity, prefs)
     }
 
     fun updateTotpLock(on: Boolean) {
         totpLockOn = on
         if (!on) totpUnlocked = false
         prefs.edit().putBoolean("totp_lock", on).apply()
+        HardenedPrefs.save(activity, prefs)
         pushWidget()
     }
 
@@ -272,6 +331,7 @@ class VaultController(private val activity: FragmentActivity) {
         trashDays = d
         store.trashDays = d
         prefs.edit().putInt("trash_days", d).apply()
+        HardenedPrefs.save(activity, prefs)
     }
 
     // ---------- brute-force defence: delays after wrong passwords, optional erase ----------
@@ -391,6 +451,40 @@ class VaultController(private val activity: FragmentActivity) {
 
     fun unlock(pw: String, typedKey: String = "") {
         if (busy) return
+        // ---- batch-3 unlock gates (fail-closed) ----
+        // 1) air-gap invariant: a build that declares a network permission is not the
+        //    app the user thinks it is - refuse to open the vault with it.
+        val netPerms = AirGap.checkInstalled(activity)
+        if (netPerms.isNotEmpty()) {
+            errorMsg = "REFUSING TO UNLOCK: this build declares network permission(s) " +
+                "(${netPerms.joinToString(", ")}) - the zero-network guarantee is broken. " +
+                "Do not enter your master password. Reinstall the app from a trusted source."
+            return
+        }
+        // 2) runtime instrumentation: a debugger or hooking framework in THIS process
+        //    sees every keystroke. Paranoid mode refuses; otherwise the banner shows it.
+        val findings = RuntimeIntegrity.check()
+        if (findings.isNotEmpty() && paranoidOn) {
+            errorMsg = findings.first()
+            refreshEnvWatch()
+            return
+        }
+        // 3) pinned app signature: a re-signed (tampered or foreign) build warns loudly,
+        //    and paranoid mode refuses to unlock it.
+        val verdict = SignaturePin.decide(
+            prefs.getString("apk_sig_pin", null),
+            SignaturePin.currentCertHash(activity)
+        )
+        if (verdict == SignaturePin.Verdict.CHANGED) {
+            signatureChanged = true
+            if (paranoidOn) {
+                errorMsg = "This app binary is NOT the one that was originally installed " +
+                    "(its signing key changed). Paranoid mode refuses to unlock. Reinstall " +
+                    "from a trusted source, or turn paranoid mode off if you re-signed it " +
+                    "on purpose."
+                return
+            }
+        }
         val wait = remainingLockSeconds()
         if (wait > 0) {
             errorMsg = "Too many wrong attempts. Wait $wait s and try again."
@@ -411,7 +505,9 @@ class VaultController(private val activity: FragmentActivity) {
         scope.launch {
             val chars = pw.toCharArray()
             try {
-                val ok = withContext(Dispatchers.Default) { store.unlock(chars, sk) }
+                // unlockEx = unlock + the epoch cadence (unlock counter, periodic key
+                // rotation); the rotation path is handled right after
+                val ok = withContext(Dispatchers.Default) { store.unlockEx(chars, sk) }
                 if (ok) {
                     if (sk != null) {
                         sessionSk = sk
@@ -424,7 +520,31 @@ class VaultController(private val activity: FragmentActivity) {
                     attemptsCleared()
                     reloadFromStore()
                     afterVaultOpened()
+                    if (store.keysInvalidatedByRotation) {
+                        // the epoch rotation re-wrapped the vault key: the biometric
+                        // and YubiKey wraps held the OLD key and are dead now
+                        store.keysInvalidatedByRotation = false
+                        try {
+                            store.clearBio()
+                            BioKeys.delete()
+                        } catch (e: Exception) {
+                            // ignore
+                        }
+                        bioOn = false
+                        disableYubi()
+                        notice = "Security rotation completed: the vault got a fresh " +
+                            "encryption key this unlock (epoch ${store.epoch()}).\n\n" +
+                            "- Biometric unlock and the YubiKey wrap were tied to the old " +
+                            "key - re-enable them in Settings.\n" +
+                            "- Old file copies still open with your master password." // honest: not forward secrecy
+                    }
                     if (vaultSwapDetected()) warnAboutSwappedVault() else rememberVaultIdentity()
+                    // audit chain: report (advisory) - never block the unlock on it
+                    if (store.auditChainOk() == false) {
+                        notice = (notice ?: "") +
+                            "\n\nNOTE: the vault's tamper-evident audit chain did NOT verify. " +
+                            "The file may have been modified or rolled back outside this app."
+                    }
                     route = Route.Home
                 } else {
                     // The burn attempt runs BEFORE the lockout bookkeeping and must be
@@ -1247,7 +1367,35 @@ class VaultController(private val activity: FragmentActivity) {
     private val inactivityTicker = object : Runnable {
         override fun run() {
             checkInactivity()
+            checkIntegrityWatch()
             handler.postDelayed(this, 15_000)
+        }
+    }
+
+    /**
+     * Key-tamper watchdog polling (batch 3): the native core re-verifies an HMAC tag
+     * over the sharded vault key every few seconds; if it ever reports "poisoned" the
+     * key no longer matches what was armed (memory corruption / tampering) - wipe
+     * everything and make the user re-unlock.
+     */
+    fun checkIntegrityWatch() {
+        if (!store.isUnlocked()) return
+        if (store.integrityStatus() == "poisoned") {
+            lock()
+            notice = "The vault key integrity check FAILED (its memory was modified " +
+                "or left RAM). The vault was locked and wiped as a precaution. Re-unlock " +
+                "- and if this repeats, treat this device as compromised."
+        }
+    }
+
+    /** Locks the vault when the screen goes off (cold-boot defence, can be turned off). */
+    private val screenOffReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
+            if (intent?.action == android.content.Intent.ACTION_SCREEN_OFF &&
+                lockScreenOffOn && store.isUnlocked() && !suppressLock
+            ) {
+                lock()
+            }
         }
     }
 
@@ -1260,6 +1408,93 @@ class VaultController(private val activity: FragmentActivity) {
         store.afterSave = { rememberVaultIdentity() }
         store.trashDays = trashDays
         handler.postDelayed(inactivityTicker, 15_000)
+        restoreHardenedPrefs()
+        pinSignatureOnFirstRun()
+        try {
+            androidx.core.content.ContextCompat.registerReceiver(
+                activity,
+                screenOffReceiver,
+                android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        } catch (e: Exception) {
+            // receiver registration failed - the inactivity timeout still covers locking
+        }
+    }
+
+    /**
+     * Hardened prefs restore (batch 3): the security-relevant settings are mirrored
+     * into a MAC-protected store. On startup the protected values are restored FROM
+     * that store, so plain-preferences edits made outside the app (root) are reverted;
+     * a broken tag means someone tampered with them - wipe the store, warn loudly.
+     */
+    private fun restoreHardenedPrefs() {
+        val hp = HardenedPrefs.load(activity)
+        if (hp.tampered) {
+            HardenedPrefs.wipe(activity)
+            notice = "WARNING: the app's protected settings were MODIFIED outside this " +
+                "app (their integrity tag failed). They were reset to defaults. If you did " +
+                "not do this, treat the device as compromised."
+            return
+        }
+        val json = hp.json ?: return
+        var changed = false
+        val e = prefs.edit()
+        for (k in HardenedPrefs.PROTECTED_KEYS) {
+            if (!json.has(k)) continue
+            when (val v = json.get(k)) {
+                is Boolean -> {
+                    if (prefs.getBoolean(k, !v) != v) {
+                        e.putBoolean(k, v); changed = true
+                        when (k) {
+                            "paranoid_env" -> paranoidOn = v
+                            "panic_shake" -> panicShakeOn = v
+                            "private_kb" -> privateKeyboard = v
+                            "autofill_enabled" -> autofillOn = v
+                            "totp_lock" -> totpLockOn = v
+                            "secure_kb" -> secureKeyboardOn = v
+                            "lock_screen_off" -> lockScreenOffOn = v
+                        }
+                    }
+                }
+                is Int -> {
+                    if (prefs.getInt(k, -1) != v) {
+                        e.putInt(k, v); changed = true
+                        when (k) {
+                            "pw_days" -> pwDays = v
+                            "inactivity_min" -> inactivityMin = v
+                            "erase_after" -> eraseAfter = v
+                            "trash_days" -> {
+                                trashDays = v
+                                store.trashDays = v
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (changed) e.apply()
+    }
+
+    /**
+     * Runtime APK signature pin (batch 3): the FIRST run records the signing
+     * certificate hash (inside the MAC-protected store); every later unlock compares.
+     */
+    private fun pinSignatureOnFirstRun() {
+        val current = SignaturePin.currentCertHash(activity) ?: return
+        if (prefs.getString("apk_sig_pin", null) == null) {
+            prefs.edit().putString("apk_sig_pin", current).apply()
+            HardenedPrefs.save(activity, prefs)
+        } else {
+            val verdict = SignaturePin.decide(
+                prefs.getString("apk_sig_pin", null),
+                current
+            )
+            signatureChanged = verdict == SignaturePin.Verdict.CHANGED
+            if (signatureChanged) {
+                refreshEnvWatch()
+            }
+        }
     }
 
     private fun clearAttachmentCache() {
@@ -1371,6 +1606,7 @@ class VaultController(private val activity: FragmentActivity) {
         yubiFile.delete()
         File(yubiFile.path + ".tmp").delete()
         DeviceSecret.delete(skFile)
+        HardenedPrefs.wipe(activity)
         prefs.edit().clear().apply()
         store.erase()
         sessionSk?.fill(0)
@@ -1389,6 +1625,9 @@ class VaultController(private val activity: FragmentActivity) {
         totpUnlocked = false
         trashDays = 30
         yubiOn = false
+        signatureChanged = false
+        secureKeyboardOn = true
+        lockScreenOffOn = true
         gate = null
         gateError = null
         errorMsg = null

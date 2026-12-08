@@ -50,6 +50,10 @@ pub use error::CoreError;
 /// per-thread, so tests install it on their own thread). Not part of the FFI surface.
 #[doc(hidden)]
 pub use hardening::install_seccomp_deny_list;
+/// Test-support: the memory-fencing and sharding primitives (FencedBuf/ShardedKey)
+/// and the IntegrityWatch controls. Not part of the FFI surface.
+#[doc(hidden)]
+pub use hardening::{arm_watch, disarm_watch, verify_watch, FencedBuf, ShardedKey};
 pub use hardening::{harden, LockedBuf};
 pub use kit::{kit_is_kit_file, kit_open, kit_seal};
 pub use totp::{

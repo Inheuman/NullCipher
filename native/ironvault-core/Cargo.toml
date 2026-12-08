@@ -51,3 +51,8 @@ opt-level = 2
 overflow-checks = true
 codegen-units = 1
 lto = "thin"
+# No debug info, no symbol names in the shipped core: build paths, source file
+# names and function names are useful to an attacker probing the binary and are
+# pure bloat here (panic messages keep working; backtraces get addresses only).
+debug = false
+strip = "symbols"

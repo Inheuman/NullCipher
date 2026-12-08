@@ -155,6 +155,20 @@ fun App(c: VaultController) {
 fun PasswordGateDialog(c: VaultController) {
     val action = c.gate ?: return
     var pw by remember(action) { mutableStateOf("") }
+    val secureState = remember(action) { SecureTextState() }
+    val typedReady = if (c.secureKeyboardOn) secureState.length > 0 else pw.isNotEmpty()
+    val submit = {
+        if (c.secureKeyboardOn) {
+            val chars = secureState.chars()
+            val pwText = String(chars)
+            chars.fill('\u0000')
+            secureState.clear()
+            c.submitGate(pwText)
+        } else {
+            c.submitGate(pw)
+        }
+        Unit
+    }
     AlertDialog(
         onDismissRequest = { if (!c.busy) c.cancelGate() },
         title = { Text(action.title) },
@@ -169,14 +183,24 @@ fun PasswordGateDialog(c: VaultController) {
                     )
                 }
                 Text(action.explain, style = MaterialTheme.typography.bodySmall)
-                SecretField(pw, { pw = it }, "Current master password", ImeAction.Done) { c.submitGate(pw) }
+                if (c.secureKeyboardOn) {
+                    // same in-app keyboard as the lock screen: no IME sees the master password
+                    SecureSecretField(
+                        secureState,
+                        "Current master password",
+                        randomizeOrder = c.paranoidOn,
+                        onDone = { submit() },
+                    )
+                } else {
+                    SecretField(pw, { pw = it }, "Current master password", ImeAction.Done) { submit() }
+                }
                 c.gateError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = !c.busy && pw.isNotEmpty(),
-                onClick = { c.submitGate(pw) }
+                enabled = !c.busy && typedReady,
+                onClick = { submit() }
             ) { Text(if (c.busy) "Checking…" else "Confirm") }
         },
         dismissButton = {
@@ -424,6 +448,7 @@ fun SetupScreen(c: VaultController) {
 fun LockedScreen(c: VaultController) {
     var pw by remember { mutableStateOf("") }
     var sk by remember { mutableStateOf("") }
+    val secureState = remember { SecureTextState() }
     val bioReady = c.bioAllowed()
     // brute-force protection: after several wrong attempts the app enforces a wait
     var countdown by remember { mutableIntStateOf(c.remainingLockSeconds()) }
@@ -434,6 +459,19 @@ fun LockedScreen(c: VaultController) {
         }
     }
     LaunchedEffect(Unit) { if (c.bioAllowed()) c.unlockWithBio() }
+    val typedPwReady = if (c.secureKeyboardOn) secureState.length > 0 else pw.isNotEmpty()
+    val submit = {
+        if (c.secureKeyboardOn) {
+            val chars = secureState.chars()
+            val pwText = String(chars)
+            chars.fill('\u0000')
+            secureState.clear()
+            c.unlock(pwText, sk)
+        } else {
+            c.unlock(pw, sk)
+        }
+        Unit
+    }
     Scaffold { pad ->
         Column(
             Modifier
@@ -454,16 +492,27 @@ fun LockedScreen(c: VaultController) {
                     color = MaterialTheme.colorScheme.error
                 )
             }
-            SecretField(
-                pw, { pw = it }, "Master password",
-                if (c.needsTypedSecretKey) ImeAction.Next else ImeAction.Done
-            ) { c.unlock(pw, sk) }
+            if (c.secureKeyboardOn) {
+                // in-app keyboard: no third-party IME ever sees the master password;
+                // the value lives in a char buffer until submit wipes it
+                SecureSecretField(
+                    secureState,
+                    "Master password",
+                    randomizeOrder = c.paranoidOn,
+                    onDone = { submit() },
+                )
+            } else {
+                SecretField(
+                    pw, { pw = it }, "Master password",
+                    if (c.needsTypedSecretKey) ImeAction.Next else ImeAction.Done
+                ) { submit() }
+            }
             if (c.needsTypedSecretKey) {
                 Text(
                     "This phone doesn't have your Secret Key yet. Type it from your emergency kit (one time only).",
                     style = MaterialTheme.typography.bodySmall
                 )
-                SecretField(sk, { sk = it }, "Secret Key", ImeAction.Done) { c.unlock(pw, sk) }
+                SecretField(sk, { sk = it }, "Secret Key", ImeAction.Done) { submit() }
             }
             if (c.bioOn && !bioReady) {
                 Text(
@@ -473,8 +522,8 @@ fun LockedScreen(c: VaultController) {
             }
             c.errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
-                onClick = { c.unlock(pw, sk) },
-                enabled = !c.busy && pw.isNotEmpty() && countdown == 0 &&
+                onClick = { submit() },
+                enabled = !c.busy && typedPwReady && countdown == 0 &&
                     (!c.needsTypedSecretKey || sk.isNotEmpty()),
                 modifier = Modifier.fillMaxWidth()
             ) { Text(if (c.busy) "Unlocking..." else "Unlock") }
@@ -2148,7 +2197,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            // ---------- panic + paranoid environment ----------
+            // ---------- panic + paranoid environment + batch-3 posture ----------
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Panic gestures", style = MaterialTheme.typography.titleMedium)
@@ -2174,6 +2223,46 @@ fun SettingsScreen(c: VaultController) {
                         }
                         Switch(checked = c.paranoidOn, onCheckedChange = { c.updateParanoidEnv(it) })
                     }
+                }
+            }
+
+            // ---------- batch 3: secure input + cold-boot + live integrity ----------
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Secure input & runtime checks", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("In-app secure keyboard", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Master passwords are typed into a self-drawn key grid into a char " +
+                                    "buffer - no keyboard app ever sees a keystroke. Keys shuffle once " +
+                                    "per session in paranoid mode.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(checked = c.secureKeyboardOn, onCheckedChange = { c.updateSecureKeyboard(it) })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Lock when the screen goes off", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Cold-boot defence: keys are wiped from RAM the moment the screen " +
+                                    "turns off, not just when you leave the app.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(checked = c.lockScreenOffOn, onCheckedChange = { c.updateLockScreenOff(it) })
+                    }
+                    val audit = c.auditNow()
+                    Text(
+                        "Live status:\n" +
+                            "\u2022 Key-tamper watchdog: ${c.integrityNow()}\n" +
+                            "\u2022 Vault key epoch (rotations): ${c.epochNow()}\n" +
+                            "\u2022 Audit chain: ${when (audit) { null -> "n/a"; true -> "verified"; else -> "BROKEN" }}\n" +
+                            "\u2022 Air gap (network permissions): ${if (c.airGapIntact()) "intact" else "BROKEN"}\n" +
+                            "\u2022 App signature: ${if (c.signatureChanged) "CHANGED since first run" else "matches the pinned key"}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
             }
 

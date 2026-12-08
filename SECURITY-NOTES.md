@@ -1,4 +1,4 @@
-# SECURITY-NOTES — version 1.9
+# SECURITY-NOTES — version 2.0
 
 This document maps every finding from the security review to what was implemented, and states
 the remaining limits honestly. File references are relative to `app/src/main/java/com/ironvault/app/`.
@@ -646,3 +646,187 @@ read.
   what an attacker sees - the decoy's believability is still your responsibility.
 - `EnvWatch` reads only what unprivileged Android exposes; an attacker who disables
   the probes (root) is out of scope by definition.
+
+## Version 2.0 addendum (batch 3: "beyond the memory wall")
+
+Batch 1 (1.8) put the vault key in sealed, mlocked, non-dumpable memory. Batch 2 (1.9)
+took away the attacker's syscalls. Batch 3 assumes those walls can be climbed and makes
+the key *unusable* and the tampering *visible*; it also hardens the input path, the
+filesystem surface, the supply chain, and the app's own self-image. Rust work: `hardening.rs`
+(`FencedBuf`, `ShardedKey`, `IntegrityWatch`, `mlockall`, `mincore`), `vault.rs` (layer-bound
+contexts, commitment tags, unlock cadence, audit chain, panic-safe scrub). App work:
+`RuntimeIntegrity.kt`, `Posture.kt`, `AirGap.kt`, `SignaturePin.kt`, `HardenedPrefs.kt`,
+`SecureKeyboard.kt` (new); `VaultStore.kt`, `VaultController.kt`, `App.kt`, `MainActivity.kt`,
+`VaultCrypto.kt`, `AndroidManifest.xml` (changed). A dedicated CI gate now regenerates the
+UniFFI Kotlin bindings and fails on drift.
+
+### 10.1 mprotect read-fencing (`FencedBuf`)
+
+The recombination buffer for the key is a `PROT_NONE`-by-default anonymous mapping.
+`with_access` flips it to readable for exactly one closure, wipes the pages inside the
+window, and flips it back. Outside the window, a stray read of that memory is a SIGSEGV,
+not a key. Honest limit: a ROOT attacker can simply `mprotect` the range again - the fence
+targets everyone else (injected code that does not expect the fault, exploit chains
+without a syscall-free fast path).
+
+### 10.2 XOR key sharding (`ShardedKey`)
+
+The DEK is stored as two independent XOR shards in separate `LockedBuf`s; no single memory
+object holds the whole key at rest, and the assembled key exists only inside the fenced
+window while a crypto call runs. A single out-of-bounds read anywhere can no longer
+reconstruct the key. Shards are read-only after construction, so the watchdog can verify
+them concurrently with vault operations.
+
+### 10.3 `mlockall(MCL_CURRENT | MCL_FUTURE)` + `mincore(2)` swap audit
+
+`harden()` now pins the whole address space best-effort (Android's RLIMIT_MEMLOCK caps
+how much actually sticks; the per-buffer mlocks remain the guarantee). `LockedBuf::is_resident`
+asks the kernel via `mincore` whether every page of a key buffer is still in RAM - a locked
+page that left RAM is tampering, not bad luck, and the watchdog treats it as such.
+
+### 10.4 Key-tamper watchdog (`IntegrityWatch`)
+
+A background thread re-derives an HMAC-SHA256 tag over the assembled key every 3 seconds
+with a one-time random MAC key of its own (held in a `LockedBuf`, only a `Weak` reference
+to the key), compares it constant-time against the tag computed at arm time, and runs the
+`mincore` residency audit. Any mismatch poisons the process: the next vault operation
+wipes the key and the decrypted entries and refuses (`with()` poison gate, exported as
+`integrityStatus` - the app polls it every 15 s and locks + warns on "poisoned"). Honest
+limit: the watchdog detects CORRUPTION and mutation of the key in RAM; an attacker who can
+read the key without touching it (root + `/proc/pid/mem`) is not detected by this - the
+sharding and fencing reduce what a single read yields.
+
+### 10.5 Panic-safe unwind
+
+Every exported vault operation runs through `with()` / `with_plain()`, which catch unwinds,
+SCRUB the key and decrypted entries while the mutex is still held, and only then resume the
+panic. Panic strategy stays `unwind` ON PURPOSE (abort would skip the zeroize Drop impls).
+
+### 10.6 Vault-file IO hardening (Kotlin side - the core does no file IO)
+
+`VaultStore.writeText` now (1) refuses to write over a symlink, a hard-linked file
+(`unix:nlink > 1`) or a non-regular file, (2) fsyncs the DIRECTORY after the atomic rename
+so the rename itself survives a power cut, and (3) reads the file back and verifies
+byte-for-byte before declaring a save successful. The init path runs the same checks before
+reading. Best-effort on filesystems without unix attributes.
+
+### 10.7 Layer-bound crypto contexts + key-commitment tags
+
+Two format changes, both invisible in the file (AADs are never stored) and uniform across
+real slots and filler slots:
+
+- **Layer-bound wrap and slot-data contexts.** New seals use
+  `ironvault:v5:wrap:$m:$t:$p:$sk:$vid:$layer` (layer = decoy | h1 | h2) and
+  `ironvault:v5:hdata:$vid:$slot:$rev`. The historical shared contexts let a decoy wrap be
+  swapped with a hidden-slot wrap (and slot 1's data blob with slot 2's - identical AAD,
+  identical vid, only rev had to match). Readers try the new contexts first and fall back to
+  v3/v4/v2/v1 for blobs written by older versions.
+- **Key-commitment tags for the decoy layer** (`wtag`, `ctag`). AES-GCM does not commit to
+  its KEY; `ctag = HMAC(HMAC(dek, "commit:data"), aad || blob)` is verified constant-time
+  BEFORE the GCM open, so a transplanted blob or key-substitution attempt fails the tag
+  check instead of "decrypting" something under the wrong key. The tag is written by every
+  decoy save (Rust and the Kotlin reference path alike) and verified on open when present.
+  Hidden slots deliberately carry no tag: filler/real indistinguishability is load-bearing,
+  and their protection comes from the layer-bound contexts above.
+
+### 10.8 Epoch rotation (unlock cadence)
+
+`unlockEx` (used by the app; plain `unlock` keeps its legacy semantics for tests) bumps an
+in-file unlock counter (`uc`) and, every 25 unlocks (or via the test hook), rotates the
+active layer's vault key: a fresh random DEK wrapped under the SAME KEK (the re-wrap needs
+the KEK, which is never stored, so rotation happens inside the password moment), entries
+re-encrypted, `ep` bumped, biometric wrap dropped. The app persists the returned header
+immediately, clears the biometric/YubiKey wraps and asks the user to re-register them.
+Honest limits: this caps the lifetime of one DEK across ciphertexts, forces blobs onto the
+newest context scheme on a natural cadence and kills old biometric wraps - but it is NOT
+forward secrecy against the master password (old file copies still open with the password;
+that requires a password change, which already rotates everything). The unlock counter is
+header metadata of the same class as `rev` (which already revealed save counts).
+
+### 10.9 Tamper-evident audit chain
+
+Every decoy save folds bounded mutation records (adds/removes/changes, ids capped) into an
+append-only SHA-256 hash chain that lives INSIDE the encrypted header field `audit`, sealed
+under `HMAC(dek, "audit-key")` with the current rev in its AAD. `auditVerify` recomputes the
+chain; the app surfaces a broken chain after unlock. Honest limits: the chain is advisory
+evidence protected by the same key as everything else - it adds sequence integrity and
+visibility, NOT external notarization; a root attacker running the app's own code can
+recompute it. It covers the decoy layer only (a hidden session holds only its own key). A
+Kotlin-reference-mode save drops the (un-updatable) chain instead of leaving a stale one.
+
+### 10.10 Anti-instrumentation tripwire (`RuntimeIntegrity`)
+
+`/proc/self/status` TracerPid and a `/proc/self/maps` scan for Frida / Substrate /
+(X)posed / SandHook markers. Findings always go to the banner; paranoid mode refuses to
+unlock. This is the detection layer the seccomp deny-list cannot provide (a debugger
+attached BEFORE startup, or syscall-free injection frameworks).
+
+### 10.11 Root / debug / SELinux posture (`Posture`) + overlay-weapon count
+
+su/Magisk/KernelSU artifacts, debuggable/test-key builds, permissive SELinux, and a count
+of installed apps holding SYSTEM_ALERT_WINDOW (via the new manifest `<queries>` block) all
+feed the hostile-environment banner. Detection, not defense - honest by design.
+
+### 10.12 Self-enforced air gap (`AirGap`)
+
+At every unlock the app asserts its own installed manifest declares no INTERNET (or any
+network) permission. A future build that grows one refuses to unlock with a loud message -
+the zero-network claim becomes a runtime invariant, not a README line.
+
+### 10.13 Runtime APK signature pin (`SignaturePin`)
+
+The signing-certificate SHA-256 is pinned at first run (inside the MAC-protected prefs) and
+re-checked on every unlock. A re-signed/tampered rebuild warns loudly; paranoid mode
+refuses to unlock. Honest limit: the pin is first-run - a tampered build installed BEFORE
+first use becomes the pinned original; a legitimate re-sign by the owner triggers the same
+warning (paranoid users turn it off knowingly).
+
+### 10.14 MAC-protected security preferences (`HardenedPrefs`)
+
+The settings a coercion/root attacker would flip (paranoid mode, panic shake, inactivity
+timeout, erase-after-N, autofill, TOTP lock, secure keyboard, screen-off lock, signature
+pin) are mirrored into a file carrying an AndroidKeyStore HMAC tag - the same trust anchor
+as RollbackGuard. On startup the protected values are restored FROM the store (plain-prefs
+edits made outside the app are reverted); a broken tag wipes the store and warns.
+
+### 10.15 In-app secure keyboard (`SecureKeyboard.kt`)
+
+Master passwords (lock screen + gate dialogs) are typed into a self-drawn key grid backed
+by a char buffer: no third-party IME receives a keystroke, there is no suggestion history,
+no clipboard path and no accessibility tree text; the display shows dot-count only via
+Canvas. Keys shuffle once per session in paranoid mode. The buffer is zeroized on submit.
+Honest limit: the final handoff to the unlock API is still a `String` (see limit A9 in
+section D - the full String-free path stays future work); the keyboard removes the IME and
+clipboard channels, which are the ones third-party code can reach.
+
+### 10.16 Cold-boot defence + process-death scrub
+
+A `SCREEN_OFF` receiver locks the vault (keys wiped from RAM) the moment the screen goes
+off - configurable, on by default. `onTrimMemory(TRIM_MEMORY_COMPLETE)` locks before the
+system kills the process. Combined with 1.8's field-level reads, the window in which a
+decrypted key exists in RAM shrinks to "app on screen and in use".
+
+### 10.17 Supply chain (build reproducibility posture)
+
+`rust-toolchain.toml` pins the toolchain channel (pin an exact version for reproducible
+releases); `[profile.release]` strips symbols and debug info from the shipped core; Gradle
+`dependencyLocking` is enabled (generate the lockfile once with
+`gradle dependencies --write-locks` and commit it next to verification-metadata.xml); CI
+now regenerates the UniFFI bindings and fails on drift. Honest limits: cargo-vet policies,
+cargo-miri on the syscall layer (it does not emulate mlock/memfd), `-Zrandomize-layout`
+fuzz builds and a CycloneDX SBOM remain open follow-ups; `cargo auditable` requires
+switching the release build invocation to `cargo auditable build` inside cargo-ndk.
+
+### 10.18 The ceilings, stated plainly
+
+Batch 3 moves the line but does not move the wall:
+
+- **Root with /proc/pid/mem** still wins eventually: sharding and fencing raise the cost
+  per read, the watchdog catches clumsy tampering, but a patient root attacker reading
+  memory is beyond any in-app defense. The honest posture is detection + warning.
+- **Old file copies** still open with the master password after rotation (no forward
+  secrecy); a password change remains the real reset button.
+- **First-run windows**: the signature pin and the hardened prefs cannot retroactively
+  protect a device compromised before first launch.
+- **The audit chain** is evidence, not a ledger - it proves sequence integrity, not
+  external truth.

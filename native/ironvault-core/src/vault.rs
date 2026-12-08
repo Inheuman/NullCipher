@@ -52,15 +52,21 @@
 //! in a `Mutex<VaultInner>` and every exported method takes `&self`.
 
 use serde_json::{json, Map, Value};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use sha2::{Digest, Sha256};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{self, KEY_LEN, NONCE_LEN};
 use crate::error::CoreError;
-use crate::hardening::LockedBuf;
+use crate::hardening::{arm_watch, disarm_watch, is_poisoned, reset_poison, LockedBuf, ShardedKey};
 use crate::rng;
+
+/// A key pair of (unwrapped vault key, password-derived KEK) as returned by the
+/// wrap checks - the KEK is only needed by the epoch-rotation re-wrap.
+type OpenedKey = (Zeroizing<Vec<u8>>, Zeroizing<[u8; KEY_LEN]>);
 
 // Standard ("Maximum") Argon2id settings - identical to VaultCrypto.
 pub const ARGON_MEM_KIB: u32 = 65536;
@@ -71,6 +77,50 @@ pub const MAX_ITER: u32 = 4;
 pub const MAX_PAR: u32 = 1;
 
 const BIO_AAD_PREFIX: &[u8] = b"ironvault:v2:bio:";
+
+/// Layer-bound wrap context (v6 AAD, "lv" = layer). Unlike the shared v3 context it
+/// binds each key wrap to WHICH layer it belongs to, so a decoy wrap cannot be
+/// silently swapped with a hidden-slot wrap (or slot 1 with slot 2). The context
+/// string is never stored in the file - readers try it first and fall back to the
+/// historical v3/v2/v1 contexts for blobs written by older versions.
+fn aad_wrap_v6(m: u32, t: u32, p: u32, sk: bool, vid: &str, layer: &str) -> Vec<u8> {
+    format!(
+        "ironvault:v5:wrap:{m}:{t}:{p}:{}:{vid}:{layer}",
+        if sk { "sk" } else { "nosk" }
+    )
+    .into_bytes()
+}
+
+/// Layer-bound hidden-slot data context (v5): binds a slot's entry blob to its slot
+/// index, killing slot<->slot blob swaps that the shared "ironvault:v4:hdata:$vid:$rev"
+/// context allowed between two slots with the same vault id and revision.
+fn aad_slot_data_v5(vid: &str, slot: usize, rev: i64) -> Vec<u8> {
+    format!("ironvault:v5:hdata:{vid}:{slot}:{rev}").into_bytes()
+}
+
+/// Key-commitment contexts. Standard AES-GCM does not commit to its KEY: a crafted
+/// (key, ciphertext) pair can authenticate under two different keys. The decoy layer
+/// additionally stores HMAC commitment tags ("wtag" for the key wrap, "ctag" for the
+/// entry blob) keyed off the same key, so a key-substitution or cross-layer blob
+/// transplant fails the tag check BEFORE any decryption is attempted. Hidden slots
+/// deliberately carry no such tag: their indistinguishability from filler slots is
+/// load-bearing, and their protection comes from the layer-bound contexts above.
+const COMMIT_WRAP_CTX: &[u8] = b"ironvault:v3:commit:wrap";
+const COMMIT_DATA_CTX: &[u8] = b"ironvault:v3:commit:data";
+/// Key-derivation context for the tamper-evident audit chain (see `audit` below).
+const AUDIT_KEY_CTX: &[u8] = b"ironvault:v3:audit-key";
+const AUDIT_AAD_PREFIX: &str = "ironvault:v3:audit:";
+
+/// Rotate the active layer's vault key every N successful unlocks (epoch rotation):
+/// a fresh random DEK is wrapped under the SAME KEK and the entries are re-encrypted.
+/// This caps the lifetime of one DEK across ciphertexts, forces every blob onto the
+/// newest context scheme on a natural cadence, and invalidates biometric / YubiKey
+/// wraps of the OLD key (the app re-registers them). It is NOT forward secrecy
+/// against the master password itself - old file copies still open with the old
+/// password until the underlying file blocks are gone; see SECURITY-NOTES.md.
+const ROTATE_EVERY: i64 = 25;
+/// How many mutation records the tamper-evident audit chain keeps (bounded storage).
+const AUDIT_DEPTH: usize = 32;
 
 /// Number of hidden-capable slots in the v5 layout (slot 1 = legacy `h*` fields,
 /// slot 2 = `h2*` fields). The decoy layer lives outside the slots (legacy `salt`/
@@ -466,8 +516,9 @@ enum LoadFail {
 /// All mutable vault state. Held behind a Mutex inside the exported `CoreVault`.
 struct VaultInner {
     header: Map<String, Value>,
-    /// The ACTIVE partition's vault key, mlock'ed so it cannot be swapped out.
-    dek: Option<LockedBuf>,
+    /// The ACTIVE partition's vault key: XOR-sharded across two mlock'ed buffers and
+    /// recombined only inside a PROT_NONE-fenced window (see hardening.rs).
+    dek: Option<Arc<ShardedKey>>,
     data: Option<Zeroizing<String>>,
     partition: Partition,
     /// Slots this process has claimed with `create_hidden_partition` (in-memory
@@ -476,6 +527,11 @@ struct VaultInner {
     /// indistinguishable, so the session starts with no assumptions and the app's
     /// dialog warns that adding a hidden partition may replace an existing one.
     claims: Vec<usize>,
+    /// Mutation records waiting to be folded into the tamper-evident audit chain at
+    /// the next decoy-layer seal (see seal_file / audit_verify).
+    audit_pending: Vec<Value>,
+    /// Test-only hook: force the next unlock to rotate the epoch (see ROTATE_EVERY).
+    force_rotate: bool,
     test_rng: Option<rng::TestDrbg>,
 }
 
@@ -488,6 +544,19 @@ pub struct CoreVault {
 
 // ---- private helpers ----
 impl VaultInner {
+    /// HMAC-SHA256 helper for the commitment tags and the audit-chain key (all keyed
+    /// off vault key material - the tags are MACs of secrets under secrets).
+    fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        let mut mac =
+            <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(msg);
+        let out = mac.finalize().into_bytes();
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&out);
+        tag
+    }
+
     fn opt_int(h: &Map<String, Value>, key: &str, default: i64) -> i64 {
         h.get(key).and_then(Value::as_i64).unwrap_or(default)
     }
@@ -566,14 +635,6 @@ impl VaultInner {
         }
     }
 
-    fn wrap_aad(&self, m: u32, t: u32, p: u32, sk: bool) -> Result<Vec<u8>, CoreError> {
-        if Self::opt_int(&self.header, "wv", 1) >= 3 {
-            Ok(aad_wrap_v3(m, t, p, &self.vault_id_or_empty()?))
-        } else {
-            Ok(aad_wrap_legacy(m, t, p, sk))
-        }
-    }
-
     /// Argon2id over the password, optionally mixed with the Secret Key.
     fn derive_kek(
         password: &str,
@@ -592,12 +653,32 @@ impl VaultInner {
 
     /// Decrypts one entry-list blob (`data` or `hdata`) with the given vault key and
     /// strips storage padding. Returns the plaintext JSON array text.
+    ///
+    /// Decoy-layer blobs carry a key-commitment tag ("ctag") written by every new
+    /// save; when present it is verified CONSTANT-TIME before any GCM work, so a
+    /// transplanted blob or a key-substitution attempt fails here instead of
+    /// "successfully" decrypting something under the wrong key. Slots carry no tag by
+    /// design (filler indistinguishability); their protection is the layer-bound
+    /// slot AAD the caller passes.
     fn open_data_blob(&self, dek: &[u8], field: &str, aad: &[u8]) -> Result<String, LoadFail> {
         let Some(data_b64) = self.header.get(field).and_then(Value::as_str) else {
             return Ok("[]".to_string());
         };
         // Kotlin would crash on corrupt base64 here; we report a damaged file instead.
         let blob = b64d(data_b64).map_err(|_| LoadFail::Auth)?;
+        if field == "data" {
+            if let Some(tag_b64) = self.header.get("ctag").and_then(Value::as_str) {
+                let tag = b64d(tag_b64).map_err(|_| LoadFail::Auth)?;
+                let k_c = Self::hmac(dek, COMMIT_DATA_CTX);
+                let mut msg = aad.to_vec();
+                msg.extend_from_slice(&blob);
+                let expected = Self::hmac(&k_c, &msg);
+                let ok = bool::from(tag.as_slice().ct_eq(&expected));
+                if !ok {
+                    return Err(LoadFail::Auth);
+                }
+            }
+        }
         let plain = crypto::aead_open(dek, &blob, aad).map_err(|_| LoadFail::Auth)?;
         let json = strip_padding(&plain).map_err(|_| LoadFail::Auth)?;
         let text = String::from_utf8(json.to_vec())
@@ -613,12 +694,19 @@ impl VaultInner {
         Ok(text)
     }
 
-    /// Derives the decoy KEK and unwraps the vault key. `None` = wrong password/Secret Key.
+    /// Derives the decoy KEK and unwraps the vault key. Returns the unwrapped key AND
+    /// the KEK (the latter only needed by the epoch-rotation re-wrap). `None` = wrong
+    /// password/Secret Key.
+    ///
+    /// AAD candidates, newest first: the layer-bound v5 context, then the shared v3
+    /// context, then the pre-vid legacy contexts. When the header carries a "wtag"
+    /// (written with every v5 wrap), the tag pins the blob to the v5 context: the
+    /// verification runs BEFORE the GCM open and a mismatch is an auth failure.
     fn check_decoy_wrap(
         &self,
         password: &str,
         secret_key: Option<&[u8]>,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, CoreError> {
+    ) -> Result<Option<OpenedKey>, CoreError> {
         let (m, t, p) = self.params()?;
         let use_sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
         if use_sk && secret_key.is_none() {
@@ -634,10 +722,66 @@ impl VaultInner {
             p,
             if use_sk { secret_key } else { None },
         )?;
-        let aad = self.wrap_aad(m, t, p, use_sk)?;
-        Ok(crypto::aead_open(&kek[..], &wrap, &aad)
-            .ok()
-            .map(|d| Zeroizing::new(d.to_vec())))
+        let candidates = self.wrap_aad_candidates(m, t, p, use_sk, "decoy")?;
+        if let Some(tag_b64) = self.header.get("wtag").and_then(Value::as_str) {
+            let tag = b64d(tag_b64)?;
+            let k_w = Self::hmac(&kek[..], COMMIT_WRAP_CTX);
+            let mut msg = candidates[0].clone();
+            msg.extend_from_slice(&wrap);
+            let expected = Self::hmac(&k_w, &msg);
+            if !bool::from(tag.as_slice().ct_eq(&expected)) {
+                return Ok(None); // tampered wrap or key substitution
+            }
+            let opened = crypto::aead_open(&kek[..], &wrap, &candidates[0])
+                .ok()
+                .map(|d| Zeroizing::new(d.to_vec()));
+            return Ok(opened.map(|d| (d, kek)));
+        }
+        for aad in &candidates {
+            if let Ok(d) = crypto::aead_open(&kek[..], &wrap, aad) {
+                return Ok(Some((Zeroizing::new(d.to_vec()), kek)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every wrap context this header could have been sealed under, newest first.
+    fn wrap_aad_candidates(
+        &self,
+        m: u32,
+        t: u32,
+        p: u32,
+        sk: bool,
+        layer: &str,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        let vid = self.vault_id_or_empty()?;
+        let mut v = vec![aad_wrap_v6(m, t, p, sk, &vid, layer)];
+        if Self::opt_int(&self.header, "wv", 1) >= 3 {
+            v.push(aad_wrap_v3(m, t, p, &vid));
+        } else {
+            v.push(aad_wrap_legacy(m, t, p, sk));
+        }
+        Ok(v)
+    }
+
+    /// The wrap context NEW seals use: the layer-bound v5 context, except in
+    /// Test-DRBG builds, which keep the historical v3 bytes so the committed
+    /// cross fixture stays byte-for-byte reproducible.
+    fn wrap_aad_for_seal(
+        &self,
+        m: u32,
+        t: u32,
+        p: u32,
+        sk: bool,
+        layer: &str,
+    ) -> Result<Vec<u8>, CoreError> {
+        if self.test_rng.is_some() {
+            if Self::opt_int(&self.header, "wv", 1) >= 3 {
+                return Ok(aad_wrap_v3(m, t, p, &self.vault_id_or_empty()?));
+            }
+            return Ok(aad_wrap_legacy(m, t, p, sk));
+        }
+        Ok(aad_wrap_v6(m, t, p, sk, &self.vault_id_or_empty()?, layer))
     }
 
     /// True when the header carries the slot's key material (real or filler).
@@ -645,16 +789,17 @@ impl VaultInner {
         self.header.contains_key(&slot_field(slot, "wrap"))
     }
 
-    /// Derives a hidden slot's KEK and unwraps the slot's vault key. `None` = wrong
-    /// password or the slot does not exist (which a wrong password cannot tell
-    /// apart). A slot shares the header's `sk` flag: the same Secret Key is mixed
-    /// with EACH partition's own password.
+    /// Derives a hidden slot's KEK and unwraps the slot's vault key. Returns the key
+    /// AND the slot's KEK (for epoch rotation). `None` = wrong password or the slot
+    /// does not exist (which a wrong password cannot tell apart). A slot shares the
+    /// header's `sk` flag: the same Secret Key is mixed with EACH partition's own
+    /// password. Wrap contexts, newest first: layer-bound v5, then the shared v3.
     fn check_slot_wrap(
         &self,
         slot: usize,
         password: &str,
         secret_key: Option<&[u8]>,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, CoreError> {
+    ) -> Result<Option<OpenedKey>, CoreError> {
         if !self.slot_exists(slot) {
             return Ok(None);
         }
@@ -674,10 +819,15 @@ impl VaultInner {
             if use_sk { secret_key } else { None },
         )?;
         let vid = self.vault_id_or_empty()?;
-        let aad = aad_wrap_v3(m, t, p, &vid);
-        Ok(crypto::aead_open(&kek[..], &wrap, &aad)
-            .ok()
-            .map(|d| Zeroizing::new(d.to_vec())))
+        let layer = format!("h{slot}");
+        let mut candidates = vec![aad_wrap_v6(m, t, p, use_sk, &vid, &layer)];
+        candidates.push(aad_wrap_v3(m, t, p, &vid));
+        for aad in &candidates {
+            if let Ok(d) = crypto::aead_open(&kek[..], &wrap, aad) {
+                return Ok(Some((Zeroizing::new(d.to_vec()), kek)));
+            }
+        }
+        Ok(None)
     }
 
     /// Creates the vault id (random 16 bytes, base64) if the header lacks one.
@@ -723,25 +873,54 @@ impl VaultInner {
     // ---- the operations, on &mut self ----
 
     fn lock(&mut self) {
-        // Dropping the LockedBuf munlocks the pages and wipes the key bytes.
+        // Dropping the ShardedKey wipes both shards through their LockedBufs; the
+        // watchdog is disarmed first so it can never see a dropped key.
+        disarm_watch();
         self.dek = None;
         self.data = None;
         self.partition = Partition::Decoy;
+        self.audit_pending.clear();
         // claims survive lock/unlock: they describe THIS file for this session
     }
 
-    /// Opens a hidden slot with an already-unwrapped key.
+    /// Opens a hidden slot with an already-unwrapped key. The slot's entry blob is
+    /// sealed under the layer-bound v5 slot context on every new save; blobs written
+    /// by older versions used the shared v4 context, so both are tried.
     fn open_slot(&mut self, slot: usize, dek: Zeroizing<Vec<u8>>) -> Result<bool, CoreError> {
-        let aad = self.aad_slot_data(slot)?;
-        match self.open_data_blob(&dek, &slot_field(slot, "data"), &aad) {
-            Ok(s) => {
+        let aads = {
+            let vid = self.vault_id_or_empty()?;
+            let rev = Self::opt_int(&self.header, &slot_field(slot, "rev"), 0);
+            vec![
+                aad_slot_data_v5(&vid, slot, rev),
+                format!("ironvault:v4:hdata:{vid}:{rev}").into_bytes(),
+            ]
+        };
+        let mut opened: Option<String> = None;
+        let mut json_err: Option<LoadFail> = None;
+        for aad in &aads {
+            match self.open_data_blob(&dek, &slot_field(slot, "data"), aad) {
+                Ok(s) => {
+                    opened = Some(s);
+                    break;
+                }
+                Err(LoadFail::Auth) => continue,
+                Err(e @ LoadFail::Json(_)) => {
+                    json_err = Some(e);
+                    break;
+                }
+            }
+        }
+        match (opened, json_err) {
+            (Some(s), _) => {
                 self.data = Some(Zeroizing::new(s));
-                self.dek = Some(LockedBuf::from_vec(dek.to_vec()));
+                let key = Arc::new(ShardedKey::from_vec(dek.to_vec()));
+                arm_watch(&key);
+                self.dek = Some(key);
                 self.partition = Partition::Slot(slot);
                 Ok(true)
             }
-            Err(LoadFail::Auth) => Ok(false),
-            Err(LoadFail::Json(msg)) => Err(CoreError::Json(msg)),
+            (_, Some(LoadFail::Json(msg))) => Err(CoreError::Json(msg)),
+            _ => Ok(false),
         }
     }
 
@@ -750,35 +929,186 @@ impl VaultInner {
     /// identically (a filler slot fails exactly like a real one).
     fn unlock(&mut self, password: &str, secret_key: Option<&[u8]>) -> Result<bool, CoreError> {
         self.partition = Partition::Decoy;
-        let dek = match self.check_decoy_wrap(password, secret_key)? {
-            Some(d) => d,
-            None => {
-                // decoy refused the password: try the hidden slots in order
-                for slot in 1..=SLOT_COUNT {
-                    if let Some(hdek) = self.check_slot_wrap(slot, password, secret_key)? {
-                        if self.open_slot(slot, hdek)? {
-                            return Ok(true);
-                        }
+        let opened = match self.check_decoy_wrap(password, secret_key)? {
+            Some((dek, _kek)) => {
+                let aad = match self.aad_decoy_data() {
+                    Ok(a) => a,
+                    // dv3 blob without a vault id: the Kotlin loadData reports this as a
+                    // refused unlock, not as an error - keep that behaviour
+                    Err(_) => return Ok(false),
+                };
+                match self.open_data_blob(&dek, "data", &aad) {
+                    Ok(s) => {
+                        self.data = Some(Zeroizing::new(s));
+                        let key = Arc::new(ShardedKey::from_vec(dek.to_vec()));
+                        arm_watch(&key);
+                        self.dek = Some(key);
+                        true
                     }
+                    Err(LoadFail::Auth) => false,
+                    Err(LoadFail::Json(msg)) => return Err(CoreError::Json(msg)),
                 }
-                return Ok(false);
             }
+            None => false,
         };
-        let aad = match self.aad_decoy_data() {
-            Ok(a) => a,
-            // dv3 blob without a vault id: the Kotlin loadData reports this as a
-            // refused unlock, not as an error - keep that behaviour
-            Err(_) => return Ok(false),
-        };
-        match self.open_data_blob(&dek, "data", &aad) {
-            Ok(s) => {
-                self.data = Some(Zeroizing::new(s));
-                self.dek = Some(LockedBuf::from_vec(dek.to_vec()));
-                Ok(true)
-            }
-            Err(LoadFail::Auth) => Ok(false),
-            Err(LoadFail::Json(msg)) => Err(CoreError::Json(msg)),
+        if opened {
+            return Ok(true);
         }
+        // decoy refused the password: try the hidden slots in order
+        for slot in 1..=SLOT_COUNT {
+            if let Some((hdek, _hkek)) = self.check_slot_wrap(slot, password, secret_key)? {
+                if self.open_slot(slot, hdek)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// unlock + the unlock-cadence bookkeeping: bumps the unlock counter ("uc") and,
+    /// when the rotation cadence fires (or the test hook forces it), rotates the
+    /// ACTIVE layer's vault key under the SAME KEK right here, inside the password
+    /// moment (the re-wrap needs the KEK, which is never stored). Returns whether the
+    /// unlock succeeded and, when a rotation happened, the new header text the caller
+    /// MUST persist immediately.
+    fn unlock_ex_inner(
+        &mut self,
+        password: &str,
+        secret_key: Option<&[u8]>,
+    ) -> Result<(bool, Option<String>), CoreError> {
+        let ok = self.unlock(password, secret_key)?;
+        if !ok {
+            return Ok((false, None));
+        }
+        self.bump_unlock_count();
+        if self.rotation_due() {
+            // the KEK was consumed inside check_*_wrap; re-derive it from the ACTIVE
+            // layer's own parameters - this runs once per ROTATE_EVERY unlocks, so
+            // the extra Argon2id pass on those unlocks is acceptable
+            let kek = self.rederive_active_kek(password, secret_key)?;
+            let text = self.rotate_active_layer(kek)?;
+            return Ok((true, Some(text)));
+        }
+        Ok((true, None))
+    }
+
+    /// Re-derives the ACTIVE layer's KEK (decoy or hidden slot) with the password
+    /// that just unlocked it.
+    fn rederive_active_kek(
+        &self,
+        password: &str,
+        secret_key: Option<&[u8]>,
+    ) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>, CoreError> {
+        let use_sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
+        if use_sk && secret_key.is_none() {
+            return Ok(None);
+        }
+        let sk = if use_sk { secret_key } else { None };
+        if let Partition::Slot(slot) = self.partition {
+            let (m, t, p) = self.slot_params(slot)?;
+            let salt = b64d(Self::req_str(&self.header, &slot_field(slot, "salt"))?)?;
+            return Ok(Some(Self::derive_kek(password, &salt, m, t, p, sk)?));
+        }
+        let (m, t, p) = self.params()?;
+        let salt = b64d(Self::req_str(&self.header, "salt")?)?;
+        Ok(Some(Self::derive_kek(password, &salt, m, t, p, sk)?))
+    }
+
+    /// True when the unlock cadence asks for an epoch rotation. Called AFTER the
+    /// unlock counter was bumped (a counter that just hit the cadence triggers it).
+    fn rotation_due(&self) -> bool {
+        if self.test_rng.is_some() {
+            return false;
+        }
+        if self.force_rotate {
+            return true;
+        }
+        let uc = Self::opt_int(&self.header, "uc", 0);
+        uc > 0 && uc % ROTATE_EVERY == 0
+    }
+
+    /// Bumps the unlock counter. Written like any other header field on the next
+    /// save; like `rev` it is ordinary header metadata (the file already reveals how
+    /// often it was re-written).
+    fn bump_unlock_count(&mut self) {
+        if self.test_rng.is_some() {
+            return; // fixture bytes stay untouched in test mode
+        }
+        let uc = Self::opt_int(&self.header, "uc", 0) + 1;
+        self.header.insert("uc".into(), json!(uc));
+    }
+
+    /// Rotates the ACTIVE layer's vault key: a brand-new random DEK wrapped under the
+    /// SAME KEK (needs the KEK - available only inside the unlock moment), entries
+    /// re-encrypted under the new key, `ep` bumped, biometric wrap dropped (it held
+    /// the old key). Returns the new file text.
+    fn rotate_active_layer(
+        &mut self,
+        kek: Option<Zeroizing<[u8; KEY_LEN]>>,
+    ) -> Result<String, CoreError> {
+        if self.dek.is_none() {
+            return Err(CoreError::Locked("vault is locked".to_string()));
+        }
+        let kek = kek.ok_or_else(|| {
+            CoreError::InvalidInput("rotation needs the key-derivation key".to_string())
+        })?;
+        let new_dek_bytes = {
+            let mut b = vec![0u8; KEY_LEN];
+            self.fill_random(&mut b)?;
+            b
+        };
+        let (m, t, p, use_sk) = if let Partition::Slot(slot) = self.partition {
+            let (m, t, p) = self.slot_params(slot)?;
+            (
+                m,
+                t,
+                p,
+                self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1,
+            )
+        } else {
+            let (m, t, p) = self.params()?;
+            let sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
+            (m, t, p, sk)
+        };
+        let layer = match self.partition {
+            Partition::Slot(slot) => format!("h{slot}"),
+            Partition::Decoy => "decoy".to_string(),
+        };
+        self.ensure_vault_id()?;
+        let nonce = self.random_nonce()?;
+        let aad = self.wrap_aad_for_seal(m, t, p, use_sk, &layer)?;
+        let wrap = crypto::aead_seal(&kek[..], &nonce, &new_dek_bytes, &aad)?;
+        match self.partition {
+            Partition::Slot(slot) => {
+                self.header
+                    .insert(slot_field(slot, "wrap"), Value::String(b64(&wrap)));
+            }
+            Partition::Decoy => {
+                self.header.insert("wrap".into(), Value::String(b64(&wrap)));
+                // commitment tag for the new wrap (same scheme as every decoy seal)
+                let k_w = Self::hmac(&kek[..], COMMIT_WRAP_CTX);
+                let mut msg = aad.clone();
+                msg.extend_from_slice(&wrap);
+                let tag = Self::hmac(&k_w, &msg);
+                self.header.insert("wtag".into(), Value::String(b64(&tag)));
+                // the old biometric wrap held the OLD key: drop it (app re-registers)
+                drop_bio_fields(&mut self.header);
+            }
+        }
+        // swap the key AFTER the wrap is written so a failure keeps the old state
+        let old = self
+            .dek
+            .replace(Arc::new(ShardedKey::from_vec(new_dek_bytes)));
+        drop(old);
+        // the epoch counter must be in the header BEFORE seal_file serializes it
+        let ep = Self::opt_int(&self.header, "ep", 0) + 1;
+        self.header.insert("ep".into(), json!(ep));
+        let text = self.seal_file()?;
+        // arm the watchdog on the NEW key
+        if let Some(k) = &self.dek {
+            arm_watch(k);
+        }
+        Ok(text)
     }
 
     /// Verifies a master password WITHOUT unlocking. While the vault is open this
@@ -824,7 +1154,9 @@ impl VaultInner {
         match self.open_data_blob(dek, "data", &aad) {
             Ok(entries) => {
                 self.data = Some(Zeroizing::new(entries));
-                self.dek = Some(LockedBuf::from_vec(dek.to_vec()));
+                let key = Arc::new(ShardedKey::from_vec(dek.to_vec()));
+                arm_watch(&key);
+                self.dek = Some(key);
                 return Ok(true);
             }
             Err(LoadFail::Auth) => {}
@@ -856,15 +1188,20 @@ impl VaultInner {
                 "entries must be a JSON array".to_string(),
             ));
         }
+        // record the mutation diff for the audit chain (no-op in test mode)
+        let old = self.parsed_entries().unwrap_or(Value::Array(Vec::new()));
+        if let (Some(o), Some(n)) = (old.as_array(), v.as_array()) {
+            self.audit_note(o, n);
+        }
         self.data = Some(Zeroizing::new(json));
         Ok(())
     }
 
     fn dek_copy(&self) -> Result<Vec<u8>, CoreError> {
-        self.dek
-            .as_ref()
-            .map(|d| d.as_slice().to_vec())
-            .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))
+        match self.dek.as_ref() {
+            None => Err(CoreError::Locked("vault is locked".to_string())),
+            Some(k) => Ok(k.with_key(|bytes| bytes.to_vec())),
+        }
     }
 
     /// Fills a hidden slot with FILLER: a random key wrap plus a random data blob,
@@ -877,6 +1214,7 @@ impl VaultInner {
         let salt = self.random_salt()?;
         // mimic the decoy's current Argon2 settings: params in the file look uniform
         let (m, t, p) = self.params()?;
+        let use_sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
         let mut throwaway = vec![0u8; KEY_LEN];
         self.fill_random(&mut throwaway)?;
         let mut dek_b = vec![0u8; KEY_LEN];
@@ -884,11 +1222,12 @@ impl VaultInner {
         let throwaway = Zeroizing::new(throwaway);
         let dek_b = Zeroizing::new(dek_b);
         let nonce = self.random_nonce()?;
+        // the filler wrap uses the SAME layer-bound context a real slot wrap uses
         let wrap = crypto::aead_seal(
             &throwaway[..],
             &nonce,
             &dek_b[..],
-            &aad_wrap_v3(m, t, p, &vid),
+            &self.wrap_aad_for_seal(m, t, p, use_sk, &format!("h{slot}"))?,
         )?;
         // the slot's rev mimics the decoy's (a filler written at creation time);
         // a burned slot keeps its own history of writes, which is equally normal
@@ -903,7 +1242,9 @@ impl VaultInner {
         self.header.insert(slot_field(slot, "dv"), json!(4));
         self.header.insert(slot_field(slot, "rev"), json!(rev));
         // random blob the size of an empty entry list ("[]" + its 16 KiB bucket),
-        // sealed under the throwaway key: no password ever opens it
+        // sealed under the throwaway key with the SAME layer-bound slot context a
+        // real slot save uses: no password ever opens it, and the AAD it was sealed
+        // under is not stored anywhere, so filler and real stays indistinguishable
         let body = if self.test_rng.is_some() {
             16usize
         } else {
@@ -912,7 +1253,12 @@ impl VaultInner {
         let mut plain = vec![0u8; body];
         self.fill_random(&mut plain)?;
         let nonce2 = self.random_nonce()?;
-        let data = crypto::aead_seal(&throwaway[..], &nonce2, &plain, &self.aad_slot_data(slot)?)?;
+        let slot_aad = if self.test_rng.is_some() {
+            self.aad_slot_data(slot)?
+        } else {
+            aad_slot_data_v5(&vid, slot, rev)
+        };
+        let data = crypto::aead_seal(&throwaway[..], &nonce2, &plain, &slot_aad)?;
         plain.zeroize();
         self.header
             .insert(slot_field(slot, "data"), Value::String(b64(&data)));
@@ -947,11 +1293,12 @@ impl VaultInner {
     }
 
     /// Re-encrypts the ACTIVE partition's entry list under its key and returns the
-    /// new file text. The decoy layer bumps `rev` and re-seals `data`; a hidden slot
-    /// bumps its own rev and re-seals its data (leaving the decoy blob, which only
-    /// the decoy key can re-seal, untouched). Every save also brings the header to
-    /// the v5 slot layout (see `ensure_slots`). Both plaintexts are padded to a fixed
-    /// size bucket first. Test-DRBG builds keep the historical unpadded format: the
+    /// new file text. The decoy layer bumps `rev` and re-seals `data` (adding the
+    /// key-commitment tag "ctag" and refreshing the tamper-evident audit chain); a
+    /// hidden slot bumps its own rev and re-seals its data under the layer-bound v5
+    /// slot context. Every save also brings the header to the v5 slot layout (see
+    /// `ensure_slots`). Both plaintexts are padded to a fixed size bucket first.
+    /// Test-DRBG builds keep the historical unpadded format and contexts: the
     /// committed cross fixture pins those exact bytes.
     fn seal_file(&mut self) -> Result<String, CoreError> {
         self.ensure_vault_id()?;
@@ -969,8 +1316,20 @@ impl VaultInner {
             self.header.insert("rev".into(), json!(rev));
             self.header.insert("dv".into(), json!(3));
         }
+        // Slot saves seal under the layer-bound v5 context (which nothing else uses,
+        // so slot<->slot blob swaps fail the GCM check). Decoy keeps its v3 data
+        // context and gains the "ctag" commitment tag instead.
         let (field, aad) = match active_slot {
-            Some(slot) => (slot_field(slot, "data"), self.aad_slot_data(slot)?),
+            Some(slot) => {
+                let vid = self.vault_id_or_empty()?;
+                let rev = Self::opt_int(&self.header, &slot_field(slot, "rev"), 0);
+                let aad = if self.test_rng.is_some() {
+                    self.aad_slot_data(slot)?
+                } else {
+                    aad_slot_data_v5(&vid, slot, rev)
+                };
+                (slot_field(slot, "data"), aad)
+            }
             None => ("data".to_string(), self.aad_decoy_data()?),
         };
         // Random material is drawn BEFORE the key/data borrows so the mutable RNG
@@ -986,6 +1345,11 @@ impl VaultInner {
             noise = vec![0u8; padded_len(plain_len) - plain_len - 4];
             self.fill_random(&mut noise)?;
         }
+        let decoy_tag: Option<[u8; 32]> = if active_slot.is_none() && self.test_rng.is_none() {
+            Some([0u8; 32]) // computed below, inside the fenced key window
+        } else {
+            None
+        };
         let dek = self
             .dek
             .as_ref()
@@ -994,17 +1358,265 @@ impl VaultInner {
             .data
             .as_ref()
             .ok_or_else(|| CoreError::Locked("no loaded data".to_string()))?;
-        let blob = if noise.is_empty() {
-            crypto::aead_seal(dek.as_slice(), &nonce, plain.as_bytes(), &aad)?
-        } else {
-            let mut padded = Vec::with_capacity(4 + plain.len() + noise.len());
-            padded.extend_from_slice(&(plain.len() as u32).to_be_bytes());
-            padded.extend_from_slice(plain.as_bytes());
-            padded.extend_from_slice(&noise);
-            crypto::aead_seal(dek.as_slice(), &nonce, &padded, &aad)?
-        };
+        let aad_ref = &aad;
+        let (blob, decoy_tag) = dek.with_key(|key| {
+            let out = if noise.is_empty() {
+                crypto::aead_seal(key, &nonce, plain.as_bytes(), aad_ref)?
+            } else {
+                let mut padded = Vec::with_capacity(4 + plain.len() + noise.len());
+                padded.extend_from_slice(&(plain.len() as u32).to_be_bytes());
+                padded.extend_from_slice(plain.as_bytes());
+                padded.extend_from_slice(&noise);
+                crypto::aead_seal(key, &nonce, &padded, aad_ref)?
+            };
+            let tag = decoy_tag.map(|_| {
+                let k_c = Self::hmac(key, COMMIT_DATA_CTX);
+                let mut msg = aad_ref.clone();
+                msg.extend_from_slice(&out);
+                Self::hmac(&k_c, &msg)
+            });
+            Ok::<(Vec<u8>, Option<[u8; 32]>), CoreError>((out, tag))
+        })?;
         self.header.insert(field, Value::String(b64(&blob)));
+        if let Some(tag) = decoy_tag {
+            self.header.insert("ctag".into(), Value::String(b64(&tag)));
+        }
+        // Decoy saves refresh the tamper-evident audit chain (see audit helpers).
+        if active_slot.is_none() && self.test_rng.is_none() {
+            self.audit_record_and_seal()?;
+        }
         Ok(Value::Object(self.header.clone()).to_string())
+    }
+
+    // ---- tamper-evident audit chain (decoy layer) ----
+    //
+    // Every decoy save folds the pending mutation records into an append-only hash
+    // chain that lives INSIDE the encrypted header field "audit":
+    //   audit = aead_seal(audit_key, nonce, chain_json, "ironvault:v3:audit:$vid:$rev")
+    //   audit_key = HMAC-SHA256(dek, "ironvault:v3:audit-key")
+    //   chain_json = { head, n, log: [ {t, rev, a, d, c, h} ] }
+    //   h = SHA256(prev_h || t || rev || a || d || c)
+    //
+    // The chain is bounded (AUDIT_DEPTH records) and travels with the vault file: it
+    // is protected by the same GCM tag as everything else, a file rolled back to an
+    // older save breaks the chain (and the RollbackGuard sidecar), and rewriting
+    // records requires the vault key. It gives POST-HOC VISIBILITY and sequence
+    // integrity - it is not an external notarization; a root attacker running the
+    // app can recompute it like the app does.
+
+    fn audit_key_for(dek: &[u8]) -> [u8; 32] {
+        Self::hmac(dek, AUDIT_KEY_CTX)
+    }
+
+    fn audit_hash(prev_hex: &str, rec: &Value, rev: i64) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(prev_hex.as_bytes());
+        hasher.update("|");
+        hasher.update(
+            rec.get("t")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .to_string(),
+        );
+        hasher.update("|");
+        hasher.update(rev.to_string());
+        hasher.update("|");
+        hasher.update(rec.get("a").map(|v| v.to_string()).unwrap_or_default());
+        hasher.update("|");
+        hasher.update(rec.get("d").map(|v| v.to_string()).unwrap_or_default());
+        hasher.update("|");
+        hasher.update(rec.get("c").map(|v| v.to_string()).unwrap_or_default());
+        let out = hasher.finalize();
+        out.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Folds pending mutation records into the chain and seals it into the header.
+    /// Called by seal_file while unlocked on the DECOY layer.
+    fn audit_record_and_seal(&mut self) -> Result<(), CoreError> {
+        // draw the random material and compute the context strings BEFORE the key
+        // borrow (the borrow checker forbids holding &self.dek across &mut uses)
+        let nonce = self.random_nonce()?;
+        let vid = self.vault_id_or_empty()?;
+        let rev = Self::opt_int(&self.header, "rev", 0);
+        let prev_aad = format!("{AUDIT_AAD_PREFIX}{vid}:{}", rev.saturating_sub(1).max(0));
+        let aad = format!("{AUDIT_AAD_PREFIX}{vid}:{rev}");
+        // 1) open the previous chain (missing/damaged = start fresh: the chain is
+        //    advisory evidence, never a blocker for saving)
+        let mut prev_head = String::new();
+        let mut log: Vec<Value> = Vec::new();
+        if let Some(audit_b64) = self.header.get("audit").and_then(Value::as_str) {
+            if let Ok(blob) = b64d(audit_b64) {
+                let plain = self.dek.as_ref().and_then(|dek| {
+                    dek.with_key(|key| {
+                        let akey = Self::audit_key_for(key);
+                        crypto::aead_open(&akey, &blob, prev_aad.as_bytes()).ok()
+                    })
+                });
+                if let Some(p) = plain {
+                    if let Ok(text) = std::str::from_utf8(&p) {
+                        if let Ok(v) = serde_json::from_str::<Value>(text) {
+                            prev_head = v
+                                .get("head")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            log = v
+                                .get("log")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+            }
+        }
+        // 2) fold the pending records. Order matters: the record's stored fields
+        //    (t, rev) must be FINALIZED before the chain hash is computed, otherwise
+        //    verification recomputes over different bytes than were hashed.
+        let pending = std::mem::take(&mut self.audit_pending);
+        for mut rec in pending {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("t".into(), json!(now_ms()));
+                obj.insert("rev".into(), json!(rev));
+            }
+            let head = Self::audit_hash(&prev_head, &rec, rev);
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("h".into(), Value::String(head.clone()));
+            }
+            prev_head = head;
+            log.push(rec);
+        }
+        if log.len() > AUDIT_DEPTH {
+            log = log.split_off(log.len() - AUDIT_DEPTH);
+        }
+        // 3) re-seal the chain under the CURRENT rev
+        let chain = json!({
+            "head": prev_head,
+            "n": log.len(),
+            "log": log,
+        });
+        let blob = self
+            .dek
+            .as_ref()
+            .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))?
+            .with_key(|key| {
+                let akey = Self::audit_key_for(key);
+                crypto::aead_seal(&akey, &nonce, chain.to_string().as_bytes(), aad.as_bytes())
+            })?;
+        self.header
+            .insert("audit".into(), Value::String(b64(&blob)));
+        Ok(())
+    }
+
+    /// Recomputes the audit chain (decoy layer, must be unlocked). Returns
+    /// (ok, depth, first broken record index or -1).
+    fn audit_verify(&self) -> Result<(bool, i64, i64), CoreError> {
+        let Some(audit_b64) = self.header.get("audit").and_then(Value::as_str) else {
+            return Ok((true, 0, -1)); // no chain yet - nothing to verify
+        };
+        let blob = b64d(audit_b64)?;
+        let rev = Self::opt_int(&self.header, "rev", 0);
+        let vid = self.vault_id_or_empty().unwrap_or_default();
+        let aad = format!("{AUDIT_AAD_PREFIX}{vid}:{rev}");
+        let plain = self.dek.as_ref().and_then(|dek| {
+            dek.with_key(|key| {
+                let akey = Self::audit_key_for(key);
+                crypto::aead_open(&akey, &blob, aad.as_bytes()).ok()
+            })
+        });
+        let Some(p) = plain else {
+            return Ok((false, 0, 0)); // chain unreadable: tampered or pre-rotation
+        };
+        let text = std::str::from_utf8(&p)
+            .map_err(|_| CoreError::Json("audit chain is not UTF-8".to_string()))?;
+        let v: Value = serde_json::from_str(text)
+            .map_err(|e| CoreError::Json(format!("audit chain is not JSON: {e}")))?;
+        let head = v.get("head").and_then(Value::as_str).unwrap_or("");
+        let log = v
+            .get("log")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut prev = String::new();
+        for (i, rec) in log.iter().enumerate() {
+            let rev_i = rec.get("rev").and_then(Value::as_i64).unwrap_or(0);
+            let expect = Self::audit_hash(&prev, rec, rev_i);
+            let got = rec.get("h").and_then(Value::as_str).unwrap_or("");
+            if got != expect {
+                return Ok((false, log.len() as i64, i as i64));
+            }
+            prev = expect;
+        }
+        let ok = head == prev && !log.is_empty() || (log.is_empty() && head.is_empty());
+        Ok((ok, log.len() as i64, if ok { -1 } else { log.len() as i64 }))
+    }
+
+    /// Records a mutation diff for the audit chain (ids capped, counts real).
+    fn audit_note(&mut self, old: &[Value], new: &[Value]) {
+        if self.test_rng.is_some() {
+            return; // fixture bytes stay untouched in test mode
+        }
+        let ids = |arr: &[Value]| -> Vec<String> {
+            arr.iter()
+                .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        };
+        let old_ids = ids(old);
+        let new_ids = ids(new);
+        let added: Vec<String> = new_ids
+            .iter()
+            .filter(|i| !old_ids.contains(i))
+            .take(64)
+            .cloned()
+            .collect();
+        let removed: Vec<String> = old_ids
+            .iter()
+            .filter(|i| !new_ids.contains(i))
+            .take(64)
+            .cloned()
+            .collect();
+        let changed: Vec<String> = new_ids
+            .iter()
+            .filter(|i| {
+                old_ids.contains(i)
+                    && old
+                        .iter()
+                        .find(|e| e.get("id").and_then(Value::as_str) == Some(i.as_str()))
+                        != new
+                            .iter()
+                            .find(|e| e.get("id").and_then(Value::as_str) == Some(i.as_str()))
+            })
+            .take(64)
+            .cloned()
+            .collect();
+        if added.is_empty() && removed.is_empty() && changed.is_empty() {
+            return;
+        }
+        if self.audit_pending.len() >= 8 {
+            self.audit_pending.remove(0);
+        }
+        self.audit_pending.push(json!({
+            "t": now_ms(),
+            "a": added,
+            "d": removed,
+            "c": changed,
+        }));
+    }
+
+    /// Records a single-entry touch (history restore / clear / wholesale upsert).
+    fn audit_note_touch(&mut self, id: &str) {
+        if self.test_rng.is_some() {
+            return;
+        }
+        if self.audit_pending.len() >= 8 {
+            self.audit_pending.remove(0);
+        }
+        self.audit_pending.push(json!({
+            "t": now_ms(),
+            "a": [],
+            "d": [],
+            "c": [id],
+        }));
     }
 
     fn change_password(
@@ -1022,18 +1634,27 @@ impl VaultInner {
         let kek = Self::derive_kek(new_password, &salt, m, t, p, Some(secret_key))?;
         let mut new_dek_bytes = vec![0u8; KEY_LEN];
         self.fill_random(&mut new_dek_bytes)?;
-        let new_dek = LockedBuf::from_vec(new_dek_bytes);
+        let new_dek = Arc::new(ShardedKey::from_vec(new_dek_bytes));
         let nonce = self.random_nonce()?;
         let active_slot = match self.partition {
             Partition::Slot(i) if self.header.contains_key(&slot_field(i, "wrap")) => Some(i),
             _ => None,
         };
-        let wrap = crypto::aead_seal(
-            &kek[..],
-            &nonce,
-            new_dek.as_slice(),
-            &aad_wrap_v3(m, t, p, &vid),
-        )?;
+        let use_sk = true; // change_password always upgrades to Secret Key mode
+                           // NEW seals use the layer-bound v5 wrap context (the reader still accepts the
+                           // shared v3 context for blobs written by older versions)
+        let layer = match active_slot {
+            Some(slot) => format!("h{slot}"),
+            None => "decoy".to_string(),
+        };
+        let wrap = new_dek.with_key(|key| {
+            crypto::aead_seal(
+                &kek[..],
+                &nonce,
+                key,
+                &self.wrap_aad_for_seal(m, t, p, use_sk, &layer)?,
+            )
+        })?;
         if let Some(slot) = active_slot {
             // rotate the HIDDEN slot's key and password
             self.header
@@ -1053,8 +1674,18 @@ impl VaultInner {
             self.header.insert("t".into(), json!(t));
             self.header.insert("p".into(), json!(p));
             self.header.insert("wrap".into(), Value::String(b64(&wrap)));
+            // commitment tag for the new wrap (verifies against the v5 context)
+            if self.test_rng.is_none() {
+                let k_w = Self::hmac(&kek[..], COMMIT_WRAP_CTX);
+                let aad5 = aad_wrap_v6(m, t, p, use_sk, &vid, "decoy");
+                let mut msg = aad5;
+                msg.extend_from_slice(&wrap);
+                let tag = Self::hmac(&k_w, &msg);
+                self.header.insert("wtag".into(), Value::String(b64(&tag)));
+            }
             drop_bio_fields(&mut self.header);
         }
+        arm_watch(&new_dek);
         self.dek = Some(new_dek);
         self.seal_file()
     }
@@ -1084,24 +1715,34 @@ impl VaultInner {
             let wrap0 = b64d(Self::req_str(&self.header, &slot_field(slot, "wrap"))?)?;
             let kek0 = Self::derive_kek(password, &salt0, m0, t0, p0, sk)?;
             let vid0 = self.vault_id_or_empty()?;
-            if crypto::aead_open(&kek0[..], &wrap0, &aad_wrap_v3(m0, t0, p0, &vid0)).is_err() {
+            // the stored wrap may be layer-bound v5 or shared v3: try both
+            let ok = crypto::aead_open(&kek0[..], &wrap0, &aad_wrap_v3(m0, t0, p0, &vid0)).is_ok()
+                || crypto::aead_open(
+                    &kek0[..],
+                    &wrap0,
+                    &aad_wrap_v6(m0, t0, p0, use_sk, &vid0, &format!("h{slot}")),
+                )
+                .is_ok();
+            if !ok {
                 return Ok(None);
             }
             let salt = self.random_salt()?;
             let (m, t, p) = Self::params_for(maximum);
-            let vid = self.ensure_vault_id()?;
+            self.ensure_vault_id()?;
             let kek = Self::derive_kek(password, &salt, m, t, p, sk)?;
             let nonce = self.random_nonce()?;
             let dek = self
                 .dek
                 .as_ref()
                 .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))?;
-            let wrap = crypto::aead_seal(
-                &kek[..],
-                &nonce,
-                dek.as_slice(),
-                &aad_wrap_v3(m, t, p, &vid),
-            )?;
+            let wrap = dek.with_key(|key| {
+                crypto::aead_seal(
+                    &kek[..],
+                    &nonce,
+                    key,
+                    &self.wrap_aad_for_seal(m, t, p, use_sk, &format!("h{slot}"))?,
+                )
+            })?;
             self.header
                 .insert(slot_field(slot, "salt"), Value::String(b64(&salt)));
             self.header.insert(slot_field(slot, "m"), json!(m));
@@ -1117,15 +1758,22 @@ impl VaultInner {
             return Ok(None);
         }
         let sk = if use_sk { secret_key } else { None };
-        // 1) verify the password against the CURRENT settings
+        // 1) verify the password against the CURRENT settings (wrap may be v5- or v3-bound)
         let salt0 = b64d(Self::req_str(&self.header, "salt")?)?;
         let wrap0 = b64d(Self::req_str(&self.header, "wrap")?)?;
         let kek0 = Self::derive_kek(password, &salt0, m0, t0, p0, sk)?;
-        let aad0 = self.wrap_aad(m0, t0, p0, use_sk)?;
-        if crypto::aead_open(&kek0[..], &wrap0, &aad0).is_err() {
+        let vid0 = self.vault_id_or_empty()?;
+        let ok = crypto::aead_open(&kek0[..], &wrap0, &aad_wrap_v3(m0, t0, p0, &vid0)).is_ok()
+            || crypto::aead_open(
+                &kek0[..],
+                &wrap0,
+                &aad_wrap_v6(m0, t0, p0, use_sk, &vid0, "decoy"),
+            )
+            .is_ok();
+        if !ok {
             return Ok(None);
         }
-        // 2) re-wrap the SAME vault key under the new settings (fresh salt, v3 context)
+        // 2) re-wrap the SAME vault key under the new settings (fresh salt)
         let salt = self.random_salt()?;
         let (m, t, p) = Self::params_for(maximum);
         let vid = self.ensure_vault_id()?;
@@ -1135,18 +1783,29 @@ impl VaultInner {
             .dek
             .as_ref()
             .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))?;
-        let wrap = crypto::aead_seal(
-            &kek[..],
-            &nonce,
-            dek.as_slice(),
-            &aad_wrap_v3(m, t, p, &vid),
-        )?;
+        let wrap = dek.with_key(|key| {
+            crypto::aead_seal(
+                &kek[..],
+                &nonce,
+                key,
+                &self.wrap_aad_for_seal(m, t, p, use_sk, "decoy")?,
+            )
+        })?;
         self.header.insert("wv".into(), json!(3));
         self.header.insert("salt".into(), Value::String(b64(&salt)));
         self.header.insert("m".into(), json!(m));
         self.header.insert("t".into(), json!(t));
         self.header.insert("p".into(), json!(p));
         self.header.insert("wrap".into(), Value::String(b64(&wrap)));
+        // refresh the commitment tag for the re-wrapped key
+        if self.test_rng.is_none() {
+            let k_w = Self::hmac(&kek[..], COMMIT_WRAP_CTX);
+            let aad5 = aad_wrap_v6(m, t, p, use_sk, &vid, "decoy");
+            let mut msg = aad5;
+            msg.extend_from_slice(&wrap);
+            let tag = Self::hmac(&k_w, &msg);
+            self.header.insert("wtag".into(), Value::String(b64(&tag)));
+        }
         Ok(Some(Value::Object(self.header.clone()).to_string()))
     }
 
@@ -1190,11 +1849,13 @@ impl VaultInner {
         self.fill_random(&mut dek_b_bytes)?;
         let dek_b = LockedBuf::from_vec(dek_b_bytes);
         let nonce = self.random_nonce()?;
+        let use_sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
+        // the new slot's wrap uses the SAME layer-bound context a filler slot uses
         let slot_wrap = crypto::aead_seal(
             &kek[..],
             &nonce,
             dek_b.as_slice(),
-            &aad_wrap_v3(m, t, p, &vid),
+            &self.wrap_aad_for_seal(m, t, p, use_sk, &format!("h{slot}"))?,
         )?;
         let rev = Self::opt_int(&self.header, "rev", 0);
         self.header
@@ -1206,7 +1867,12 @@ impl VaultInner {
             .insert(slot_field(slot, "wrap"), Value::String(b64(&slot_wrap)));
         self.header.insert(slot_field(slot, "dv"), json!(4));
         self.header.insert(slot_field(slot, "rev"), json!(rev));
-        let aad = format!("ironvault:v4:hdata:{vid}:{rev}").into_bytes();
+        // same for the slot's fresh entry list: layer-bound v5 slot context
+        let aad = if self.test_rng.is_some() {
+            format!("ironvault:v4:hdata:{vid}:{rev}").into_bytes()
+        } else {
+            aad_slot_data_v5(&vid, slot, rev)
+        };
         let nonce2 = self.random_nonce()?;
         // pad the fresh, empty hidden list like every later hidden save
         let empty_len = 2usize; // "[]"
@@ -1506,6 +2172,7 @@ impl VaultInner {
             };
             out.push(merged);
         }
+        self.audit_note(s_arr, &out);
         self.data = Some(Zeroizing::new(Value::Array(out).to_string()));
         Ok(())
     }
@@ -1532,6 +2199,7 @@ impl VaultInner {
             Some(i) => arr[i] = e,
             None => arr.push(e),
         }
+        self.audit_note_touch(&id);
         self.data = Some(Zeroizing::new(v.to_string()));
         Ok(())
     }
@@ -1571,6 +2239,7 @@ impl VaultInner {
                 eo.insert("history".into(), Value::Array(new_hist));
             }
         }
+        self.audit_note_touch(id);
         self.data = Some(Zeroizing::new(v.to_string()));
         Ok(true)
     }
@@ -1592,6 +2261,7 @@ impl VaultInner {
             }
         }
         if found {
+            self.audit_note_touch(id);
             self.data = Some(Zeroizing::new(v.to_string()));
         }
         Ok(found)
@@ -1640,6 +2310,8 @@ impl VaultInner {
         self.lock();
         self.header = h;
         self.claims.clear();
+        self.audit_pending.clear();
+        self.force_rotate = false;
         Ok(Value::Object(self.header.clone()).to_string())
     }
 
@@ -1672,19 +2344,59 @@ impl VaultInner {
 }
 
 impl CoreVault {
+    /// Every exported operation runs through this gate. It does two jobs:
+    ///  1) **Poison check** - when the integrity watchdog flagged a key tamper, the
+    ///     vault wipes itself and refuses everything (fail-closed).
+    ///  2) **Panic-safe unwind** - a panic inside an operation scrubs the key and the
+    ///     decrypted entries BEFORE the unwind resumes, so even a crash path never
+    ///     leaves key material behind (unwind stays enabled ON PURPOSE: abort would
+    ///     skip the zeroize Drop impls).
     fn with<T>(
         &self,
         f: impl FnOnce(&mut VaultInner) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         let mut guard: MutexGuard<'_, VaultInner> =
             self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        f(&mut guard)
+        if is_poisoned() && guard.dek.is_some() {
+            // tamper detected: wipe everything and refuse (the caller re-unlocks)
+            guard.data = None;
+            if let Some(k) = guard.dek.take() {
+                // the watchdog holds only a Weak, so the unwrap succeeds; even when it
+                // would not, dropping the Arc wipes the shards via Drop
+                if let Ok(mut owned) = Arc::try_unwrap(k) {
+                    owned.scrub();
+                }
+            }
+            disarm_watch();
+            reset_poison();
+            return Err(CoreError::Crypto(
+                "key integrity check failed - vault locked".to_string(),
+            ));
+        }
+        match catch_unwind(AssertUnwindSafe(|| f(&mut guard))) {
+            Ok(r) => r,
+            Err(payload) => {
+                // scrub BEFORE the unwind continues (the guard still gives &mut here)
+                guard.data = None;
+                guard.dek = None;
+                disarm_watch();
+                resume_unwind(payload);
+            }
+        }
     }
 
     fn with_plain<T>(&self, f: impl FnOnce(&mut VaultInner) -> T) -> T {
         let mut guard: MutexGuard<'_, VaultInner> =
             self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        f(&mut guard)
+        match catch_unwind(AssertUnwindSafe(|| f(&mut guard))) {
+            Ok(r) => r,
+            Err(payload) => {
+                guard.data = None;
+                guard.dek = None;
+                disarm_watch();
+                resume_unwind(payload);
+            }
+        }
     }
 
     fn from_inner(header: Map<String, Value>) -> Result<Self, CoreError> {
@@ -1695,6 +2407,8 @@ impl CoreVault {
                 data: None,
                 partition: Partition::Decoy,
                 claims: Vec::new(),
+                audit_pending: Vec::new(),
+                force_rotate: false,
                 test_rng: None,
             }),
         };
@@ -1707,6 +2421,33 @@ impl CoreVault {
     pub fn set_test_rng(&self, seed: &[u8]) {
         self.with_plain(|i| i.test_rng = Some(rng::TestDrbg::new(seed)));
     }
+
+    /// Test support: force the next unlock to rotate the epoch (ROTATE_EVERY unlocks
+    /// would take too long in a test). No-op with the test DRBG on.
+    #[doc(hidden)]
+    pub fn force_rotation_due(&self) {
+        self.with_plain(|i| i.force_rotate = true);
+    }
+}
+
+/// The outcome of [`CoreVault::unlock_ex`]: whether the password opened the
+/// vault, and (when the epoch rotation fired) the new header text that the app
+/// MUST persist immediately plus a flag telling it to re-register the biometric /
+/// YubiKey wraps (they held the previous key).
+#[derive(uniffi::Record)]
+pub struct UnlockOutcome {
+    pub unlocked: bool,
+    pub header_json: Option<String>,
+    pub rotated: bool,
+}
+
+/// What [`CoreVault::audit_verify`] found: whether the tamper-evident chain holds,
+/// how many records it keeps, and the first broken record (-1 = none broken).
+#[derive(uniffi::Record)]
+pub struct AuditReport {
+    pub ok: bool,
+    pub depth: i64,
+    pub broken_at: i64,
 }
 
 // ---- exported API ----
@@ -1749,6 +2490,11 @@ impl CoreVault {
         let kek = VaultInner::derive_kek(&password, &salt, m, t, p, Some(secret_key.as_slice()))?;
         let mut nonce = [0u8; NONCE_LEN];
         rng::fill(&mut nonce)?;
+        // The initial wrap stays on the shared v3 context (nothing pins these bytes,
+        // but keeping it means brand-new vaults stay readable by every reader back to
+        // the original app release); it upgrades to the layer-bound v5 context +
+        // commitment tag at the first rotation / password change. The DECOY data blob
+        // gains its ctag on the very first save.
         let wrap = crypto::aead_seal(&kek[..], &nonce, &dek_bytes, &aad_wrap_v3(m, t, p, &vid))?;
         let mut header = Map::new();
         header.insert("v".into(), json!(2));
@@ -1764,10 +2510,12 @@ impl CoreVault {
         let vault = Self {
             inner: Mutex::new(VaultInner {
                 header,
-                dek: Some(LockedBuf::from_vec(dek_bytes)),
+                dek: Some(Arc::new(ShardedKey::from_vec(dek_bytes))),
                 data: Some(Zeroizing::new("[]".to_string())),
                 partition: Partition::Decoy,
                 claims: Vec::new(),
+                audit_pending: Vec::new(),
+                force_rotate: false,
                 test_rng: None,
             }),
         };
@@ -1823,6 +2571,61 @@ impl CoreVault {
         self.with(|i| i.unlock(&password, secret_key.as_ref().map(|z| z.as_slice())))
     }
 
+    /// unlock + the unlock cadence: bumps the in-file unlock counter and rotates the
+    /// active layer's vault key every ROTATE_EVERY unlocks (fresh random DEK,
+    /// re-wrapped under the same KEK, entries re-encrypted). When `rotated` is true
+    /// the caller must persist `header_json` right away and re-register biometric /
+    /// YubiKey unlock. Prefer this over plain `unlock` in the app.
+    pub fn unlock_ex(
+        &self,
+        password: String,
+        secret_key: Option<Vec<u8>>,
+    ) -> Result<UnlockOutcome, CoreError> {
+        let password = Zeroizing::new(password);
+        let secret_key = secret_key.map(Zeroizing::new);
+        self.with(|i| {
+            let (ok, rotated) =
+                i.unlock_ex_inner(&password, secret_key.as_ref().map(|z| z.as_slice()))?;
+            Ok(UnlockOutcome {
+                unlocked: ok,
+                header_json: rotated.clone(),
+                rotated: rotated.is_some(),
+            })
+        })
+    }
+
+    /// "off" | "ok" | "poisoned" - the state of the key-tamper watchdog. "poisoned"
+    /// means the key no longer matches its armed tag (or an mlocked page left RAM):
+    /// the vault already wiped itself, the app should tell the user to re-unlock and
+    /// treat the device as hostile until proven otherwise.
+    pub fn integrity_status(&self) -> String {
+        let armed = crate::hardening::watch_armed();
+        if is_poisoned() {
+            "poisoned".to_string()
+        } else if armed {
+            "ok".to_string()
+        } else {
+            "off".to_string()
+        }
+    }
+
+    /// Recomputes the tamper-evident audit chain of the decoy layer (needs an
+    /// unlocked vault). See the module docs for what the chain does and does not
+    /// prove.
+    pub fn audit_verify(&self) -> Result<AuditReport, CoreError> {
+        let (ok, depth, broken_at) = self.with(|i| i.audit_verify())?;
+        Ok(AuditReport {
+            ok,
+            depth,
+            broken_at,
+        })
+    }
+
+    /// How many epoch rotations the active layer has had (0 = never rotated).
+    pub fn epoch(&self) -> i64 {
+        self.with_plain(|i| VaultInner::opt_int(&i.header, "ep", 0))
+    }
+
     /// Verifies a master password WITHOUT unlocking (step-up confirmation).
     /// Needs the Secret Key when the vault uses one.
     pub fn verify_password(
@@ -1856,8 +2659,10 @@ impl CoreVault {
     /// Forgets the vault key and the decrypted entries (zeroized, not just dropped).
     pub fn lock(&self) {
         self.with_plain(|i| {
+            crate::hardening::disarm_watch();
             i.dek = None;
             i.data = None;
+            i.audit_pending.clear();
         })
     }
 

@@ -39,6 +39,45 @@ class VaultStore(private val file: File) {
     companion object {
         /** How many previous versions are kept per entry (for the undo/history feature). */
         const val HISTORY_PER_ENTRY = 10
+
+        /** Best-effort unix checks: regular file, exactly one hard link, no symlink. */
+        fun verifyFileIsPlainRegular(f: File) {
+            if (!f.exists()) return // first write - nothing to check yet
+            try {
+                val path = f.toPath()
+                if (java.nio.file.Files.isSymbolicLink(path)) {
+                    throw GeneralSecurityException("vault file is a symlink")
+                }
+                if (!java.nio.file.Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    throw GeneralSecurityException("vault file is not a regular file")
+                }
+                val nlink = java.nio.file.Files.getAttribute(
+                    path, "unix:nlink", java.nio.file.LinkOption.NOFOLLOW_LINKS
+                ) as? Int
+                if (nlink != null && nlink > 1) {
+                    throw GeneralSecurityException(
+                        "vault file has $nlink hard links - refusing to write"
+                    )
+                }
+            } catch (e: UnsupportedOperationException) {
+                // filesystem without unix attrs - checks unavailable, not fatal
+            }
+        }
+
+        /** fsyncs the directory entry (POSIX-faithful atomic writes). Best-effort. */
+        fun syncDirectory(dir: File?) {
+            if (dir == null) return
+            try {
+                val fd = android.system.Os.open(dir.absolutePath, android.system.OsConstants.O_RDONLY, 0)
+                try {
+                    android.system.Os.fsync(fd)
+                } finally {
+                    android.system.Os.close(fd)
+                }
+            } catch (e: Exception) {
+                // best-effort: older kernels / odd filesystems refuse directory fsync
+            }
+        }
     }
 
     /** How many previous versions are kept per entry (for the undo/history feature). */
@@ -69,6 +108,8 @@ class VaultStore(private val file: File) {
     init {
         if (CoreGateway.available) {
             core = try {
+                // rooted-attacker redirect checks BEFORE reading (symlink/hardlink/fifo)
+                verifyFileIsPlainRegular(file)
                 if (file.exists()) CoreVault.fromFile(file.readText()) else null
             } catch (e: Exception) {
                 // damaged / unsupported header: behave exactly like the Kotlin path would
@@ -77,6 +118,7 @@ class VaultStore(private val file: File) {
         }
         if (core == null) {
             header = try {
+                verifyFileIsPlainRegular(file)
                 if (file.exists()) JSONObject(file.readText()) else null
             } catch (e: Exception) {
                 null
@@ -232,13 +274,88 @@ class VaultStore(private val file: File) {
         if (useSk && secretKey == null) return false
         val kek = deriveKek(password, b64d(h.getString("salt")), m, t, p, if (useSk) secretKey else null)
         return try {
-            val d = VaultCrypto.open(kek, b64d(h.getString("wrap")), wrapAad(h, m, t, p, useSk))
+            val d = openWrapWithCandidates(h, kek, m, t, p, useSk)
+                ?: return false
             loadData(d)
         } catch (e: GeneralSecurityException) {
             false
         } finally {
             kek.fill(0)
         }
+    }
+
+    /**
+     * Native unlock WITH the batch-3 unlock cadence: bumps the in-file unlock
+     * counter and - every N unlocks - rotates the vault key. When [UnlockOutcome.rotated]
+     * fired, the returned header MUST be persisted immediately and [keysInvalidatedByRotation]
+     * is set: the biometric and YubiKey wraps held the PREVIOUS key and have to be
+     * re-registered by the caller.
+     */
+    fun unlockEx(password: CharArray, secretKey: ByteArray?): Boolean {
+        if (!native) return unlock(password, secretKey)
+        val cv = core ?: return false
+        val outcome = try {
+            cv.unlockEx(String(password), secretKey)
+        } catch (e: Exception) {
+            if (e is IllegalStateException) throw e
+            throw IllegalStateException("The vault file is damaged or unreadable", e)
+        }
+        if (!outcome.unlocked) return false
+        nativeUnlocked = true
+        if (outcome.rotated) {
+            outcome.headerJson?.let { writeText(it) }
+            keysInvalidatedByRotation = true
+        }
+        loadEntriesFromCore()
+        return true
+    }
+
+    /** Set by [unlockEx] when the vault key was rotated (bio / YubiKey wraps stale). */
+    var keysInvalidatedByRotation = false
+
+    /** The Rust key-tamper watchdog status: "off" | "ok" | "poisoned". */
+    fun integrityStatus(): String =
+        if (native) core?.integrityStatus() ?: "off" else "off"
+
+    /** How many epoch rotations the active layer has had. */
+    fun epoch(): Int = if (native) (core?.epoch() ?: 0L).toInt() else 0
+
+    /** Recomputes the tamper-evident audit chain (native mode, unlocked). */
+    fun auditChainOk(): Boolean? = try {
+        if (native) core?.auditVerify()?.ok else null
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Opens the key wrap trying every context this file could have been sealed
+     * under, newest first: the layer-bound v5 context, the shared v3 context, the
+     * pre-vid legacy contexts. Returns the unwrapped vault key or null (= wrong
+     * password for every context).
+     */
+    private fun openWrapWithCandidates(
+        h: JSONObject,
+        kek: ByteArray,
+        m: Int,
+        t: Int,
+        p: Int,
+        sk: Boolean,
+    ): ByteArray? {
+        val blob = b64d(h.getString("wrap"))
+        val candidates = mutableListOf<ByteArray>()
+        val vid = h.optString("vid", "")
+        if (vid.isNotEmpty()) {
+            candidates.add("ironvault:v5:wrap:$m:$t:$p:${if (sk) "sk" else "nosk"}:$vid:decoy".toByteArray())
+        }
+        candidates.add(wrapAad(h, m, t, p, sk))
+        for (aad in candidates) {
+            try {
+                return VaultCrypto.open(kek, blob, aad)
+            } catch (e: GeneralSecurityException) {
+                // try the next context
+            }
+        }
+        return null
     }
 
     /**
@@ -306,12 +423,20 @@ class VaultStore(private val file: File) {
         if (h.has("data")) {
             // data blobs written before the vault-id binding used a fixed context; everything
             // written from version 1.5 on is bound to vid + revision
-            val plain = if (h.optInt("dv", 1) >= 3) {
+            val aad = if (h.optInt("dv", 1) >= 3) {
                 if (h.optString("vid", "").isEmpty()) return false
-                VaultCrypto.open(d, b64d(h.getString("data")), aadDataV3(h.getString("vid"), h.optInt("rev", 0)))
+                aadDataV3(h.getString("vid"), h.optInt("rev", 0))
             } else {
-                VaultCrypto.open(d, b64d(h.getString("data")), aadDataLegacy)
+                aadDataLegacy
             }
+            val blob = b64d(h.getString("data"))
+            // key-commitment tag (batch 3): verified BEFORE the GCM open, so a
+            // transplanted blob fails here instead of "decrypting" under a wrong key
+            val tag = h.optString("ctag", "")
+            if (tag.isNotEmpty() && !VaultCrypto.commitTagMatches(d, aad, blob, b64d(tag))) {
+                return false
+            }
+            val plain = VaultCrypto.open(d, blob, aad)
             val arr = JSONArray(String(stripStoragePadding(plain), Charsets.UTF_8))
             for (i in 0 until arr.length()) list.add(Entry.fromJson(arr.getJSONObject(i)))
             plain.fill(0)
@@ -798,14 +923,26 @@ class VaultStore(private val file: File) {
             val rev = h.optInt("rev", 0) + 1
             h.put("rev", rev).put("dv", 3)
             val plain = json.toByteArray(Charsets.UTF_8)
-            h.put("data", b64(VaultCrypto.seal(d, plain, aadDataV3(vid, rev))))
+            val blob = VaultCrypto.seal(d, plain, aadDataV3(vid, rev))
             plain.fill(0)
+            h.put("data", b64(blob))
+            // commitment tag for the freshly sealed blob (same scheme as the core)
+            h.put("ctag", b64(VaultCrypto.commitTag(d, aadDataV3(vid, rev), blob)))
+            // a stale audit chain (sealed under the previous rev, written by the Rust
+            // core) would read as "broken" - the Kotlin reference path cannot update
+            // it, so it drops the field instead; the core re-creates the chain here
+            h.remove("audit")
             writeText(headerText())
         }
         afterSave?.invoke()
     }
 
     private fun writeText(text: String) {
+        // --- filesystem integrity checks (batch 3, item 21) ---
+        // Refuse to write over a symlink, a hard-linked file or a non-regular file:
+        // all three are classic rooted-attacker tricks to redirect the vault file.
+        // Best-effort: filesystems without unix attr support skip the checks.
+        verifyFileIsPlainRegular(file)
         val tmp = File(file.path + ".tmp")
         FileOutputStream(tmp).use {
             it.write(text.toByteArray(Charsets.UTF_8))
@@ -815,6 +952,17 @@ class VaultStore(private val file: File) {
             tmp.toPath(), file.toPath(),
             StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING
         )
+        // directory fsync: the rename itself must survive a power cut, or a crash
+        // could leave an OLD vault file in place with a NEW key elsewhere
+        syncDirectory(file.parentFile)
+        // read-back verification: what is on disk is byte-for-byte what we meant to
+        // write (guards against silent corruption / truncated writes)
+        val written = file.readText(Charsets.UTF_8)
+        if (written != text) {
+            throw GeneralSecurityException(
+                "vault file write could not be verified - refusing to continue"
+            )
+        }
     }
 
     /**

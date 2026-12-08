@@ -767,6 +767,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_active_slot_index(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_audit_verify(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_bio_aad_for_unwrap(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_bio_aad_for_wrap(
@@ -795,6 +797,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_entry_full_json(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_epoch(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_export_bytes(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_has_bio(
@@ -806,6 +810,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_ironvault_core_checksum_method_corevault_header_json(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_import_bytes(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_integrity_status(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_is_maximum(
     ): Int
@@ -836,6 +842,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_ironvault_core_checksum_method_corevault_totp_secrets_json(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_unlock(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_unlock_ex(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_unlock_with_dek(
     ): Int
@@ -884,6 +892,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_active_slot_index(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_ironvault_core_fn_method_corevault_audit_verify(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_bio_aad_for_unwrap(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_bio_aad_for_wrap(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -912,6 +922,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_entry_full_json(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_ironvault_core_fn_method_corevault_epoch(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_ironvault_core_fn_method_corevault_export_bytes(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_has_bio(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -923,6 +935,8 @@ internal object UniffiLib {
     external fun uniffi_ironvault_core_fn_method_corevault_header_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_import_bytes(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_ironvault_core_fn_method_corevault_integrity_status(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_is_maximum(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
@@ -954,6 +968,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_unlock(`ptr`: Long,`password`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_ironvault_core_fn_method_corevault_unlock_ex(`ptr`: Long,`password`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_unlock_with_dek(`ptr`: Long,`dek`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_ironvault_core_fn_method_corevault_upsert_entry_full(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1164,6 +1180,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_active_slot_index() and 0xFFFF) != 7358) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_audit_verify() and 0xFFFF) != 50382) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_bio_aad_for_unwrap() and 0xFFFF) != 30172) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1206,6 +1225,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_entry_full_json() and 0xFFFF) != 63809) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_epoch() and 0xFFFF) != 271) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_export_bytes() and 0xFFFF) != 8879) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1222,6 +1244,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_import_bytes() and 0xFFFF) != 48754) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_integrity_status() and 0xFFFF) != 13512) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_is_maximum() and 0xFFFF) != 38138) {
@@ -1267,6 +1292,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_unlock() and 0xFFFF) != 38641) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_unlock_ex() and 0xFFFF) != 30881) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_unlock_with_dek() and 0xFFFF) != 5156) {
@@ -1708,6 +1736,13 @@ public interface CoreVaultInterface {
     fun `activeSlotIndex`(): kotlin.Long
     
     /**
+     * Recomputes the tamper-evident audit chain of the decoy layer (needs an
+     * unlocked vault). See the module docs for what the chain does and does not
+     * prove.
+     */
+    fun `auditVerify`(): AuditReport
+    
+    /**
      * The context for opening a biometric wrap, or null for older wraps made
      * without one.
      */
@@ -1793,6 +1828,11 @@ public interface CoreVaultInterface {
     fun `entryFullJson`(`id`: kotlin.String): kotlin.String
     
     /**
+     * How many epoch rotations the active layer has had (0 = never rotated).
+     */
+    fun `epoch`(): kotlin.Long
+    
+    /**
      * The encrypted backup: the header minus the device-bound biometric part.
      */
     fun `exportBytes`(): kotlin.String
@@ -1827,6 +1867,14 @@ public interface CoreVaultInterface {
      * the app must persist (Kotlin writes the file inside importBytes).
      */
     fun `importBytes`(`text`: kotlin.String): kotlin.String
+    
+    /**
+     * "off" | "ok" | "poisoned" - the state of the key-tamper watchdog. "poisoned"
+     * means the key no longer matches its armed tag (or an mlocked page left RAM):
+     * the vault already wiped itself, the app should tell the user to re-unlock and
+     * treat the device as hostile until proven otherwise.
+     */
+    fun `integrityStatus`(): kotlin.String
     
     /**
      * True when the vault uses the heavier "Maximum" Argon2id settings.
@@ -1923,6 +1971,15 @@ public interface CoreVaultInterface {
      * file itself is unusable. On success the decrypted entries are held natively.
      */
     fun `unlock`(`password`: kotlin.String, `secretKey`: kotlin.ByteArray?): kotlin.Boolean
+    
+    /**
+     * unlock + the unlock cadence: bumps the in-file unlock counter and rotates the
+     * active layer's vault key every ROTATE_EVERY unlocks (fresh random DEK,
+     * re-wrapped under the same KEK, entries re-encrypted). When `rotated` is true
+     * the caller must persist `header_json` right away and re-register biometric /
+     * YubiKey unlock. Prefer this over plain `unlock` in the app.
+     */
+    fun `unlockEx`(`password`: kotlin.String, `secretKey`: kotlin.ByteArray?): UnlockOutcome
     
     /**
      * Biometric-style unlock with the vault key itself (the app obtains it from the
@@ -2092,6 +2149,25 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_ironvault_core_fn_method_corevault_active_slot_index(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Recomputes the tamper-evident audit chain of the decoy layer (needs an
+     * unlocked vault). See the module docs for what the chain does and does not
+     * prove.
+     */
+    @Throws(CoreException::class)override fun `auditVerify`(): AuditReport {
+            return FfiConverterTypeAuditReport.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_audit_verify(
         it,
         _status)
 }
@@ -2368,6 +2444,22 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     /**
+     * How many epoch rotations the active layer has had (0 = never rotated).
+     */override fun `epoch`(): kotlin.Long {
+            return FfiConverterLong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_epoch(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * The encrypted backup: the header minus the device-bound biometric part.
      */
     @Throws(CoreException::class)override fun `exportBytes`(): kotlin.String {
@@ -2465,6 +2557,25 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
         it,
         
         FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * "off" | "ok" | "poisoned" - the state of the key-tamper watchdog. "poisoned"
+     * means the key no longer matches its armed tag (or an mlocked page left RAM):
+     * the vault already wiped itself, the app should tell the user to re-unlock and
+     * treat the device as hostile until proven otherwise.
+     */override fun `integrityStatus`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_integrity_status(
+        it,
+        _status)
 }
     }
     )
@@ -2754,6 +2865,29 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     /**
+     * unlock + the unlock cadence: bumps the in-file unlock counter and rotates the
+     * active layer's vault key every ROTATE_EVERY unlocks (fresh random DEK,
+     * re-wrapped under the same KEK, entries re-encrypted). When `rotated` is true
+     * the caller must persist `header_json` right away and re-register biometric /
+     * YubiKey unlock. Prefer this over plain `unlock` in the app.
+     */
+    @Throws(CoreException::class)override fun `unlockEx`(`password`: kotlin.String, `secretKey`: kotlin.ByteArray?): UnlockOutcome {
+            return FfiConverterTypeUnlockOutcome.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_unlock_ex(
+        it,
+        
+        FfiConverterString.lower(`password`),
+        FfiConverterOptionalByteArray.lower(`secretKey`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Biometric-style unlock with the vault key itself (the app obtains it from the
      * Keystore-wrapped `bio` blob). Same result semantics as `unlock`.
      */
@@ -2919,6 +3053,53 @@ public object FfiConverterTypeCoreVault: FfiConverter<CoreVault, Long> {
 
 
 /**
+ * What [`CoreVault::audit_verify`] found: whether the tamper-evident chain holds,
+ * how many records it keeps, and the first broken record (-1 = none broken).
+ */
+data class AuditReport (
+    var `ok`: kotlin.Boolean
+    , 
+    var `depth`: kotlin.Long
+    , 
+    var `brokenAt`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAuditReport: FfiConverterRustBuffer<AuditReport> {
+    override fun read(buf: ByteBuffer): AuditReport {
+        return AuditReport(
+            FfiConverterBoolean.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AuditReport) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterLong.allocationSize(value.`depth`) +
+            FfiConverterLong.allocationSize(value.`brokenAt`)
+    )
+
+    override fun write(value: AuditReport, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterLong.write(value.`depth`, buf)
+            FfiConverterLong.write(value.`brokenAt`, buf)
+    }
+}
+
+
+
+/**
  * A parsed otpauth://totp/ link (same fields as `ParsedOtp` in Kotlin).
  */
 data class ParsedOtp (
@@ -2974,6 +3155,55 @@ public object FfiConverterTypeParsedOtp: FfiConverterRustBuffer<ParsedOtp> {
             FfiConverterInt.write(value.`digits`, buf)
             FfiConverterInt.write(value.`period`, buf)
             FfiConverterString.write(value.`algo`, buf)
+    }
+}
+
+
+
+/**
+ * The outcome of [`CoreVault::unlock_ex`]: whether the password opened the
+ * vault, and (when the epoch rotation fired) the new header text that the app
+ * MUST persist immediately plus a flag telling it to re-register the biometric /
+ * YubiKey wraps (they held the previous key).
+ */
+data class UnlockOutcome (
+    var `unlocked`: kotlin.Boolean
+    , 
+    var `headerJson`: kotlin.String?
+    , 
+    var `rotated`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeUnlockOutcome: FfiConverterRustBuffer<UnlockOutcome> {
+    override fun read(buf: ByteBuffer): UnlockOutcome {
+        return UnlockOutcome(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: UnlockOutcome) = (
+            FfiConverterBoolean.allocationSize(value.`unlocked`) +
+            FfiConverterOptionalString.allocationSize(value.`headerJson`) +
+            FfiConverterBoolean.allocationSize(value.`rotated`)
+    )
+
+    override fun write(value: UnlockOutcome, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`unlocked`, buf)
+            FfiConverterOptionalString.write(value.`headerJson`, buf)
+            FfiConverterBoolean.write(value.`rotated`, buf)
     }
 }
 

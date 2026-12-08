@@ -38,6 +38,15 @@ android {
     namespace = "com.ironvault.app"
     compileSdk = 35
 
+    // Dependency locking (batch 3, supply-chain): once a lockfile is generated
+    // (`gradle dependencies --write-locks`), every build resolves against the pinned
+    // versions exactly - a transitive dependency that drifts (or a hijacked
+    // repository that serves something else) breaks the build instead of shipping.
+    // The lockfile is committed alongside verification-metadata.xml.
+    dependencyLocking {
+        lockAllConfigurations()
+    }
+
     sourceSets.getByName("main") {
         // UniFFI-generated Kotlin bindings for the native core live in
         // app/src/main/java/com/ironvault/core/ironvault_core.kt (copied from
