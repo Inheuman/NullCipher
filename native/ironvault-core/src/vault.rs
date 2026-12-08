@@ -9,19 +9,32 @@
 //!   - data (legacy):  "ironvault:v1:data"
 //!   - bio:            "ironvault:v2:bio:" + raw vault-id bytes
 //!
-//! Multi-layer vaults (plausible deniability) add a second, fully independent
-//! decryption layer in the same header - a decoy layer (the fields above, mundane
-//! accounts) and a hidden layer with its own key material:
-//!   - `pv` = 1 marks a multi-layer vault
-//!   - `hsalt`/`hm`/`ht`/`hp`/`hwrap` wrap the hidden vault key (same construction
-//!     and the same Secret-Key mix as the decoy layer)
-//!   - `hdata` (hdv = 4) holds the hidden entry list, sealed under the hidden key
-//!     with AAD "ironvault:v4:hdata:$vid:$hrev" (no `rev` binding: a hidden save
-//!     must not invalidate the decoy blob, which only the decoy key can re-seal)
-//! Unlocking with the decoy password shows only the decoy entries; the SECOND
-//! password opens only the hidden partition. Wrong passwords look identical for
-//! both layers. Biometric/YubiKey unlocks keep working against whichever layer
-//! their wrapped key belongs to.
+//! Multi-layer vaults (plausible deniability) add independent decryption layers in
+//! the same header - a decoy layer (the fields above, mundane accounts) plus hidden
+//! slots, each with its own key material:
+//!   - `pv` = 1 marks a multi-layer vault (v4: ONE hidden layer, `hsalt`/`hm`/`ht`/
+//!     `hp`/`hwrap`/`hdata`); `pv` = 2 marks the v5 slot layout: TWO hidden slots,
+//!     slot 1 keeping the legacy `h*` field names, slot 2 using `h2*`.
+//!   - **Every v5 vault carries BOTH slots all the time** (fresh from `createNew`, and
+//!     older files upgrade on their next save): unused slots are filler - a random key
+//!     wrap plus a random blob sealed under a throwaway key that is destroyed
+//!     immediately. A wrong password fails a filler slot exactly like it fails a real
+//!     one, so the FILE no longer reveals whether a hidden partition exists or how
+//!     many there are; only the slot passwords know. Field names and slot count are
+//!     identical for every v5 vault.
+//!   - `hdata` (hdv = 4) holds a slot's entry list, sealed under the slot key with
+//!     AAD "ironvault:v4:hdata:$vid:$hrev" (no `rev` binding: a hidden save must not
+//!     invalidate the decoy blob, which only the decoy key can re-seal).
+//!
+//! Unlocking with the decoy password shows only the decoy entries; each slot's
+//! password opens only its own partition. Wrong passwords look identical for every
+//! layer. Biometric/YubiKey unlocks keep working against whichever layer their
+//! wrapped key belongs to.
+//!
+//! **Burn code**: a third, independent password (`bsalt`/`bwrap`, no Secret Key mix)
+//! typed at the lock screen. It never opens anything; it silently re-fills BOTH
+//! hidden slots with fresh filler (the decoy partition is untouched). The app reports
+//! a burned attempt as an ordinary wrong password, so coercion cannot tell.
 //!
 //! Storage padding: every seal grows the plaintext to a fixed size bucket
 //! ([`PAD_BUCKETS`]) so the vault file's size reveals a bucket, never the entry
@@ -41,7 +54,8 @@
 use serde_json::{json, Map, Value};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{self, KEY_LEN, NONCE_LEN};
 use crate::error::CoreError;
@@ -57,6 +71,27 @@ pub const MAX_ITER: u32 = 4;
 pub const MAX_PAR: u32 = 1;
 
 const BIO_AAD_PREFIX: &[u8] = b"ironvault:v2:bio:";
+
+/// Number of hidden-capable slots in the v5 layout (slot 1 = legacy `h*` fields,
+/// slot 2 = `h2*` fields). The decoy layer lives outside the slots (legacy `salt`/
+/// `wrap`/`data` fields), so a v5 vault always carries 1 + [`SLOT_COUNT`] decryption
+/// layers in total - the count is part of the format and reveals nothing.
+const SLOT_COUNT: usize = 2;
+
+/// The plaintext the burn-tag wrap decrypts to. Compared with `subtle`'s
+/// constant-time equality (item: never give timing hints on secret-derived bytes).
+const BURN_MARKER: &[u8] = b"IRONVAULT:BURN:1";
+
+/// Field name of hidden slot `slot` for base field `base`. Slot 1 keeps the legacy
+/// v4 names (`hsalt`, `hwrap`, ...) so existing files and the committed fixtures keep
+/// working; slot 2 uses the numbered `h2*` names.
+fn slot_field(slot: usize, base: &str) -> String {
+    if slot == 1 {
+        format!("h{base}")
+    } else {
+        format!("h{slot}{base}")
+    }
+}
 
 /// Fixed plaintext sizes the sealed entry list is padded up to. The vault file's
 /// size can therefore only reveal which bucket was used, never how many entries
@@ -80,7 +115,7 @@ fn padded_len(plain_len: usize) -> usize {
         }
     }
     let unit = PAD_BUCKETS[PAD_BUCKETS.len() - 1];
-    ((total + unit - 1) / unit) * unit
+    total.div_ceil(unit) * unit
 }
 
 /// Splits the 4-byte real-length prefix off a padded plaintext. Legacy blobs are a
@@ -103,7 +138,7 @@ fn strip_padding(plain: &[u8]) -> Result<&[u8], LoadFail> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Partition {
     Decoy,
-    Hidden,
+    Slot(usize),
 }
 
 // ---------------- field-level read / secret-merge helpers ----------------
@@ -115,11 +150,14 @@ enum Partition {
 ///   - `passkey.privateKeyPkcs8` -> "" (the public metadata stays)
 ///   - every hidden custom field's `value` -> "" + `masked: true`
 ///   - the same stripping inside every `history` item
+///
 /// Notes, attachments and all other fields stay in the metadata copy (notes are
 /// searchable and displayed without a reveal step; attachments are opaque blobs).
 fn strip_entry_secrets(e: &Value) -> Value {
     let mut out = e.clone();
-    let Some(obj) = out.as_object_mut() else { return out };
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
     if !obj
         .get("password")
         .and_then(Value::as_str)
@@ -150,7 +188,9 @@ fn strip_entry_secrets(e: &Value) -> Value {
     }
     if let Some(cfs) = obj.get_mut("cfields").and_then(Value::as_array_mut) {
         for f in cfs.iter_mut() {
-            let Some(fo) = f.as_object_mut() else { continue };
+            let Some(fo) = f.as_object_mut() else {
+                continue;
+            };
             if fo.get("hidden").and_then(Value::as_bool) == Some(true)
                 && !fo
                     .get("value")
@@ -178,8 +218,12 @@ fn strip_entry_secrets(e: &Value) -> Value {
 /// CLEAR a secret). History items are matched by `time` and merged the same way.
 fn merge_entry_secrets(stored: &Value, incoming: &Value) -> Value {
     let mut out = incoming.clone();
-    let Some(obj) = out.as_object_mut() else { return out };
-    let Some(sobj) = stored.as_object() else { return out };
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    let Some(sobj) = stored.as_object() else {
+        return out;
+    };
 
     if obj.get("pwSet").and_then(Value::as_bool) == Some(true) {
         obj.remove("pwSet");
@@ -232,7 +276,9 @@ fn merge_entry_secrets(stored: &Value, incoming: &Value) -> Value {
     if let Some(cfs) = obj.get_mut("cfields").and_then(Value::as_array_mut) {
         let stored_cfs = sobj.get("cfields").and_then(Value::as_array);
         for f in cfs.iter_mut() {
-            let Some(fo) = f.as_object_mut() else { continue };
+            let Some(fo) = f.as_object_mut() else {
+                continue;
+            };
             if fo.get("masked").and_then(Value::as_bool) != Some(true) {
                 continue;
             }
@@ -245,7 +291,9 @@ fn merge_entry_secrets(stored: &Value, incoming: &Value) -> Value {
             if !empty {
                 continue;
             }
-            let Some(id) = fo.get("id").and_then(Value::as_str) else { continue };
+            let Some(id) = fo.get("id").and_then(Value::as_str) else {
+                continue;
+            };
             if let Some(sarr) = stored_cfs {
                 for sf in sarr {
                     let Some(sfo) = sf.as_object() else { continue };
@@ -284,9 +332,25 @@ fn history_item_of(e: &Value, time: i64) -> Value {
     let mut h = Map::new();
     h.insert("time".into(), json!(time));
     for k in [
-        "kind", "title", "username", "password", "url", "notes", "totpSecret",
-        "totpDigits", "totpPeriod", "totpAlgo", "pwUpdated", "urls", "apps",
-        "tags", "folder", "fav", "cfields", "gen", "passkey",
+        "kind",
+        "title",
+        "username",
+        "password",
+        "url",
+        "notes",
+        "totpSecret",
+        "totpDigits",
+        "totpPeriod",
+        "totpAlgo",
+        "pwUpdated",
+        "urls",
+        "apps",
+        "tags",
+        "folder",
+        "fav",
+        "cfields",
+        "gen",
+        "passkey",
     ] {
         if let Some(v) = e.get(k) {
             if !v.is_null() {
@@ -301,7 +365,9 @@ fn history_item_of(e: &Value, time: i64) -> Value {
 /// `restoreHistory` copy: every snapshot field wins, absent fields fall back to
 /// their defaults). `id`, `trashedAt` and `attachments` are NOT restored.
 fn apply_history_item(entry: &mut Value, item: &Value) {
-    let Some(eo) = entry.as_object_mut() else { return };
+    let Some(eo) = entry.as_object_mut() else {
+        return;
+    };
     let Some(io) = item.as_object() else { return };
     let defaults: &[(&str, Value)] = &[
         ("kind", json!("login")),
@@ -323,10 +389,7 @@ fn apply_history_item(entry: &mut Value, item: &Value) {
         ("fav", Value::Bool(false)),
     ];
     for (k, dv) in defaults {
-        let v = io
-            .get(*k)
-            .cloned()
-            .unwrap_or_else(|| dv.clone());
+        let v = io.get(*k).cloned().unwrap_or_else(|| dv.clone());
         eo.insert((*k).into(), v);
     }
     // optional objects: absent in the snapshot means there was none
@@ -407,6 +470,12 @@ struct VaultInner {
     dek: Option<LockedBuf>,
     data: Option<Zeroizing<String>>,
     partition: Partition,
+    /// Slots this process has claimed with `create_hidden_partition` (in-memory
+    /// only - never stored in the file). Seed: a v4 `pv:1` file carries a REAL hidden
+    /// layer in slot 1, so the first claim must go to slot 2. A v5 file's slots are
+    /// indistinguishable, so the session starts with no assumptions and the app's
+    /// dialog warns that adding a hidden partition may replace an existing one.
+    claims: Vec<usize>,
     test_rng: Option<rng::TestDrbg>,
 }
 
@@ -456,11 +525,11 @@ impl VaultInner {
         }
     }
 
-    /// Same ranges as `VaultStore.readParams`, for the hidden layer's KDF fields.
-    fn hidden_params(&self) -> Result<(u32, u32, u32), CoreError> {
-        let m = Self::req_int(&self.header, "hm")?;
-        let t = Self::req_int(&self.header, "ht")?;
-        let p = Self::req_int(&self.header, "hp")?;
+    /// Same ranges as `VaultStore.readParams`, for a hidden slot's KDF fields.
+    fn slot_params(&self, slot: usize) -> Result<(u32, u32, u32), CoreError> {
+        let m = Self::req_int(&self.header, &slot_field(slot, "m"))?;
+        let t = Self::req_int(&self.header, &slot_field(slot, "t"))?;
+        let p = Self::req_int(&self.header, &slot_field(slot, "p"))?;
         if !(8192..=262_144).contains(&m) || !(1..=10).contains(&t) || !(1..=8).contains(&p) {
             return Err(CoreError::UnsupportedParams(format!(
                 "unsupported hidden partition parameters m={m} t={t} p={p}"
@@ -480,11 +549,12 @@ impl VaultInner {
         }
     }
 
-    /// GCM context of the hidden entry-list blob (revision of the last hidden write).
-    fn aad_hidden_data(&self) -> Result<Vec<u8>, CoreError> {
+    /// GCM context of a hidden slot's entry-list blob (revision of the slot's last
+    /// write; same string the v4 hidden layer used).
+    fn aad_slot_data(&self, slot: usize) -> Result<Vec<u8>, CoreError> {
         let vid = self.vault_id_or_empty()?;
-        let hrev = Self::opt_int(&self.header, "hrev", 0);
-        Ok(format!("ironvault:v4:hdata:{vid}:{hrev}").into_bytes())
+        let rev = Self::opt_int(&self.header, &slot_field(slot, "rev"), 0);
+        Ok(format!("ironvault:v4:hdata:{vid}:{rev}").into_bytes())
     }
 
     fn vault_id_or_empty(&self) -> Result<String, CoreError> {
@@ -570,24 +640,31 @@ impl VaultInner {
             .map(|d| Zeroizing::new(d.to_vec())))
     }
 
-    /// Derives the hidden KEK and unwraps the hidden vault key. `None` = wrong
-    /// password or no hidden layer. The hidden layer shares the header's `sk` flag:
-    /// the same Secret Key is mixed with EACH partition's own password.
-    fn check_hidden_wrap(
+    /// True when the header carries the slot's key material (real or filler).
+    fn slot_exists(&self, slot: usize) -> bool {
+        self.header.contains_key(&slot_field(slot, "wrap"))
+    }
+
+    /// Derives a hidden slot's KEK and unwraps the slot's vault key. `None` = wrong
+    /// password or the slot does not exist (which a wrong password cannot tell
+    /// apart). A slot shares the header's `sk` flag: the same Secret Key is mixed
+    /// with EACH partition's own password.
+    fn check_slot_wrap(
         &self,
+        slot: usize,
         password: &str,
         secret_key: Option<&[u8]>,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, CoreError> {
-        if !self.header.contains_key("hwrap") {
+        if !self.slot_exists(slot) {
             return Ok(None);
         }
         let use_sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
         if use_sk && secret_key.is_none() {
             return Ok(None);
         }
-        let (m, t, p) = self.hidden_params()?;
-        let salt = b64d(Self::req_str(&self.header, "hsalt")?)?;
-        let wrap = b64d(Self::req_str(&self.header, "hwrap")?)?;
+        let (m, t, p) = self.slot_params(slot)?;
+        let salt = b64d(Self::req_str(&self.header, &slot_field(slot, "salt"))?)?;
+        let wrap = b64d(Self::req_str(&self.header, &slot_field(slot, "wrap"))?)?;
         let kek = Self::derive_kek(
             password,
             &salt,
@@ -650,30 +727,41 @@ impl VaultInner {
         self.dek = None;
         self.data = None;
         self.partition = Partition::Decoy;
+        // claims survive lock/unlock: they describe THIS file for this session
+    }
+
+    /// Opens a hidden slot with an already-unwrapped key.
+    fn open_slot(&mut self, slot: usize, dek: Zeroizing<Vec<u8>>) -> Result<bool, CoreError> {
+        let aad = self.aad_slot_data(slot)?;
+        match self.open_data_blob(&dek, &slot_field(slot, "data"), &aad) {
+            Ok(s) => {
+                self.data = Some(Zeroizing::new(s));
+                self.dek = Some(LockedBuf::from_vec(dek.to_vec()));
+                self.partition = Partition::Slot(slot);
+                Ok(true)
+            }
+            Err(LoadFail::Auth) => Ok(false),
+            Err(LoadFail::Json(msg)) => Err(CoreError::Json(msg)),
+        }
     }
 
     /// Unlocks ONE layer: the decoy partition first, then - for multi-layer vaults -
-    /// the hidden one. Wrong passwords return false for both layers identically.
+    /// the hidden slots in order. Wrong passwords return false for every layer
+    /// identically (a filler slot fails exactly like a real one).
     fn unlock(&mut self, password: &str, secret_key: Option<&[u8]>) -> Result<bool, CoreError> {
         self.partition = Partition::Decoy;
         let dek = match self.check_decoy_wrap(password, secret_key)? {
             Some(d) => d,
             None => {
-                // decoy refused the password: try the hidden layer of a multi-layer vault
-                let Some(hdek) = self.check_hidden_wrap(password, secret_key)? else {
-                    return Ok(false);
-                };
-                let aad = self.aad_hidden_data()?;
-                match self.open_data_blob(&hdek, "hdata", &aad) {
-                    Ok(s) => {
-                        self.data = Some(Zeroizing::new(s));
-                        self.dek = Some(LockedBuf::from_vec(hdek.to_vec()));
-                        self.partition = Partition::Hidden;
-                        return Ok(true);
+                // decoy refused the password: try the hidden slots in order
+                for slot in 1..=SLOT_COUNT {
+                    if let Some(hdek) = self.check_slot_wrap(slot, password, secret_key)? {
+                        if self.open_slot(slot, hdek)? {
+                            return Ok(true);
+                        }
                     }
-                    Err(LoadFail::Auth) => return Ok(false),
-                    Err(LoadFail::Json(msg)) => return Err(CoreError::Json(msg)),
                 }
+                return Ok(false);
             }
         };
         let aad = match self.aad_decoy_data() {
@@ -694,31 +782,34 @@ impl VaultInner {
     }
 
     /// Verifies a master password WITHOUT unlocking. While the vault is open this
-    /// checks the ACTIVE partition's password; locked, it accepts either layer.
+    /// checks the ACTIVE partition's password; locked, it accepts any layer.
     fn verify_password(
         &self,
         password: &str,
         secret_key: Option<&[u8]>,
     ) -> Result<bool, CoreError> {
-        let unlocked = self.dek.is_some();
-        if unlocked && self.partition == Partition::Hidden {
-            return self
-                .check_hidden_wrap(password, secret_key)
-                .map(|o| o.is_some());
+        if self.dek.is_some() {
+            if let Partition::Slot(slot) = self.partition {
+                return self
+                    .check_slot_wrap(slot, password, secret_key)
+                    .map(|o| o.is_some());
+            }
         }
         if self.check_decoy_wrap(password, secret_key)?.is_some() {
             return Ok(true);
         }
-        if !unlocked {
-            return self
-                .check_hidden_wrap(password, secret_key)
-                .map(|o| o.is_some());
+        if self.dek.is_none() {
+            for slot in 1..=SLOT_COUNT {
+                if self.check_slot_wrap(slot, password, secret_key)?.is_some() {
+                    return Ok(true);
+                }
+            }
         }
         Ok(false)
     }
 
     /// Unlocks with the raw vault key (biometric / YubiKey flows). Tries the decoy
-    /// blob first, then the hidden blob - whichever the key belongs to opens.
+    /// blob first, then each slot's blob - whichever the key belongs to opens.
     fn unlock_with_dek(&mut self, dek: &[u8]) -> Result<bool, CoreError> {
         if dek.len() != KEY_LEN {
             return Err(CoreError::InvalidInput(format!(
@@ -739,17 +830,12 @@ impl VaultInner {
             Err(LoadFail::Auth) => {}
             Err(LoadFail::Json(msg)) => return Err(CoreError::Json(msg)),
         }
-        if self.header.contains_key("hdata") {
-            let aad = self.aad_hidden_data()?;
-            match self.open_data_blob(dek, "hdata", &aad) {
-                Ok(entries) => {
-                    self.data = Some(Zeroizing::new(entries));
-                    self.dek = Some(LockedBuf::from_vec(dek.to_vec()));
-                    self.partition = Partition::Hidden;
+        for slot in 1..=SLOT_COUNT {
+            if self.slot_exists(slot) {
+                let zdek = Zeroizing::new(dek.to_vec());
+                if self.open_slot(slot, zdek)? {
                     return Ok(true);
                 }
-                Err(LoadFail::Auth) => {}
-                Err(LoadFail::Json(msg)) => return Err(CoreError::Json(msg)),
             }
         }
         Ok(false)
@@ -781,30 +867,112 @@ impl VaultInner {
             .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))
     }
 
+    /// Fills a hidden slot with FILLER: a random key wrap plus a random data blob,
+    /// both sealed under a throwaway key that is destroyed immediately. The fields
+    /// (salt, params, wrap, data, dv, rev) are structurally identical to a real
+    /// slot's, and no password ever opens it - the file therefore cannot reveal
+    /// whether a slot is filler or a real hidden partition.
+    fn fill_slot(&mut self, slot: usize) -> Result<(), CoreError> {
+        let vid = self.ensure_vault_id()?;
+        let salt = self.random_salt()?;
+        // mimic the decoy's current Argon2 settings: params in the file look uniform
+        let (m, t, p) = self.params()?;
+        let mut throwaway = vec![0u8; KEY_LEN];
+        self.fill_random(&mut throwaway)?;
+        let mut dek_b = vec![0u8; KEY_LEN];
+        self.fill_random(&mut dek_b)?;
+        let throwaway = Zeroizing::new(throwaway);
+        let dek_b = Zeroizing::new(dek_b);
+        let nonce = self.random_nonce()?;
+        let wrap = crypto::aead_seal(
+            &throwaway[..],
+            &nonce,
+            &dek_b[..],
+            &aad_wrap_v3(m, t, p, &vid),
+        )?;
+        // the slot's rev mimics the decoy's (a filler written at creation time);
+        // a burned slot keeps its own history of writes, which is equally normal
+        let rev = Self::opt_int(&self.header, "rev", 0);
+        self.header
+            .insert(slot_field(slot, "salt"), Value::String(b64(&salt)));
+        self.header.insert(slot_field(slot, "m"), json!(m));
+        self.header.insert(slot_field(slot, "t"), json!(t));
+        self.header.insert(slot_field(slot, "p"), json!(p));
+        self.header
+            .insert(slot_field(slot, "wrap"), Value::String(b64(&wrap)));
+        self.header.insert(slot_field(slot, "dv"), json!(4));
+        self.header.insert(slot_field(slot, "rev"), json!(rev));
+        // random blob the size of an empty entry list ("[]" + its 16 KiB bucket),
+        // sealed under the throwaway key: no password ever opens it
+        let body = if self.test_rng.is_some() {
+            16usize
+        } else {
+            padded_len(2)
+        };
+        let mut plain = vec![0u8; body];
+        self.fill_random(&mut plain)?;
+        let nonce2 = self.random_nonce()?;
+        let data = crypto::aead_seal(&throwaway[..], &nonce2, &plain, &self.aad_slot_data(slot)?)?;
+        plain.zeroize();
+        self.header
+            .insert(slot_field(slot, "data"), Value::String(b64(&data)));
+        Ok(())
+    }
+
+    /// Brings the header to the v5 slot layout: both slots present, `pv` = 2.
+    /// Old files upgrade here, on their next save: a v4 single-layer vault gains two
+    /// filler slots, a v4 `pv:1` vault (real hidden layer in slot 1) gains one filler
+    /// in slot 2. Fillers are indistinguishable from real slots, so after the first
+    /// save no file reveals whether a hidden partition exists.
+    fn ensure_slots(&mut self) -> Result<(), CoreError> {
+        if Self::opt_int(&self.header, "pv", 0) >= 2 {
+            for slot in 1..=SLOT_COUNT {
+                if !self.slot_exists(slot) {
+                    self.fill_slot(slot)?;
+                }
+            }
+            return Ok(());
+        }
+        if self.header.contains_key("hwrap") {
+            // v4 multi-layer: the legacy hidden layer IS slot 1
+            self.claims = vec![1];
+        }
+        for slot in 1..=SLOT_COUNT {
+            if !self.slot_exists(slot) {
+                self.fill_slot(slot)?;
+            }
+        }
+        self.header.insert("pv".into(), json!(2));
+        Ok(())
+    }
+
     /// Re-encrypts the ACTIVE partition's entry list under its key and returns the
-    /// new file text. The decoy layer bumps `rev` and re-seals `data`; the hidden
-    /// layer bumps `hrev` and re-seals `hdata` (leaving the decoy blob, which only
-    /// the decoy key can re-seal, untouched). Both plaintexts are padded to a fixed
-    /// size bucket first. Test-DRBG builds keep the historical unpadded format:
-    /// the committed cross fixture pins those exact bytes.
+    /// new file text. The decoy layer bumps `rev` and re-seals `data`; a hidden slot
+    /// bumps its own rev and re-seals its data (leaving the decoy blob, which only
+    /// the decoy key can re-seal, untouched). Every save also brings the header to
+    /// the v5 slot layout (see `ensure_slots`). Both plaintexts are padded to a fixed
+    /// size bucket first. Test-DRBG builds keep the historical unpadded format: the
+    /// committed cross fixture pins those exact bytes.
     fn seal_file(&mut self) -> Result<String, CoreError> {
         self.ensure_vault_id()?;
-        let hidden_active = self.partition == Partition::Hidden && self.header.contains_key("hdata");
-        if hidden_active {
-            let hrev = Self::opt_int(&self.header, "hrev", 0) + 1;
-            self.header.insert("hrev".into(), json!(hrev));
-            self.header.insert("hdv".into(), json!(4));
+        self.ensure_slots()?;
+        let active_slot = match self.partition {
+            Partition::Slot(i) if self.slot_exists(i) => Some(i),
+            _ => None,
+        };
+        if let Some(slot) = active_slot {
+            let rev = Self::opt_int(&self.header, &slot_field(slot, "rev"), 0) + 1;
+            self.header.insert(slot_field(slot, "rev"), json!(rev));
+            self.header.insert(slot_field(slot, "dv"), json!(4));
         } else {
             let rev = Self::opt_int(&self.header, "rev", 0) + 1;
             self.header.insert("rev".into(), json!(rev));
             self.header.insert("dv".into(), json!(3));
         }
-        let aad = if hidden_active {
-            self.aad_hidden_data()?
-        } else {
-            self.aad_decoy_data()?
+        let (field, aad) = match active_slot {
+            Some(slot) => (slot_field(slot, "data"), self.aad_slot_data(slot)?),
+            None => ("data".to_string(), self.aad_decoy_data()?),
         };
-        let field = if hidden_active { "hdata" } else { "data" };
         // Random material is drawn BEFORE the key/data borrows so the mutable RNG
         // access never overlaps them.
         let nonce = self.random_nonce()?;
@@ -835,7 +1003,7 @@ impl VaultInner {
             padded.extend_from_slice(&noise);
             crypto::aead_seal(dek.as_slice(), &nonce, &padded, &aad)?
         };
-        self.header.insert(field.into(), Value::String(b64(&blob)));
+        self.header.insert(field, Value::String(b64(&blob)));
         Ok(Value::Object(self.header.clone()).to_string())
     }
 
@@ -856,20 +1024,25 @@ impl VaultInner {
         self.fill_random(&mut new_dek_bytes)?;
         let new_dek = LockedBuf::from_vec(new_dek_bytes);
         let nonce = self.random_nonce()?;
-        let hidden = self.partition == Partition::Hidden && self.header.contains_key("hwrap");
+        let active_slot = match self.partition {
+            Partition::Slot(i) if self.header.contains_key(&slot_field(i, "wrap")) => Some(i),
+            _ => None,
+        };
         let wrap = crypto::aead_seal(
             &kek[..],
             &nonce,
             new_dek.as_slice(),
             &aad_wrap_v3(m, t, p, &vid),
         )?;
-        if hidden {
-            // rotate the HIDDEN partition's key and password
-            self.header.insert("hsalt".into(), Value::String(b64(&salt)));
-            self.header.insert("hm".into(), json!(m));
-            self.header.insert("ht".into(), json!(t));
-            self.header.insert("hp".into(), json!(p));
-            self.header.insert("hwrap".into(), Value::String(b64(&wrap)));
+        if let Some(slot) = active_slot {
+            // rotate the HIDDEN slot's key and password
+            self.header
+                .insert(slot_field(slot, "salt"), Value::String(b64(&salt)));
+            self.header.insert(slot_field(slot, "m"), json!(m));
+            self.header.insert(slot_field(slot, "t"), json!(t));
+            self.header.insert(slot_field(slot, "p"), json!(p));
+            self.header
+                .insert(slot_field(slot, "wrap"), Value::String(b64(&wrap)));
         } else {
             // rotate the DECOY partition's key and password (Secret Key mode, v3 wrap)
             self.header.insert("v".into(), json!(2));
@@ -895,17 +1068,20 @@ impl VaultInner {
         if self.dek.is_none() {
             return Err(CoreError::Locked("vault is locked".to_string()));
         }
-        let hidden = self.partition == Partition::Hidden && self.header.contains_key("hwrap");
-        if hidden {
-            // re-wrap the hidden vault key under the new Argon2 settings
+        let active_slot = match self.partition {
+            Partition::Slot(i) if self.header.contains_key(&slot_field(i, "wrap")) => Some(i),
+            _ => None,
+        };
+        if let Some(slot) = active_slot {
+            // re-wrap the hidden slot's vault key under the new Argon2 settings
             let use_sk = self.header.get("sk").and_then(Value::as_i64).unwrap_or(0) == 1;
             if use_sk && secret_key.is_none() {
                 return Ok(None);
             }
             let sk = if use_sk { secret_key } else { None };
-            let (m0, t0, p0) = self.hidden_params()?;
-            let salt0 = b64d(Self::req_str(&self.header, "hsalt")?)?;
-            let wrap0 = b64d(Self::req_str(&self.header, "hwrap")?)?;
+            let (m0, t0, p0) = self.slot_params(slot)?;
+            let salt0 = b64d(Self::req_str(&self.header, &slot_field(slot, "salt"))?)?;
+            let wrap0 = b64d(Self::req_str(&self.header, &slot_field(slot, "wrap"))?)?;
             let kek0 = Self::derive_kek(password, &salt0, m0, t0, p0, sk)?;
             let vid0 = self.vault_id_or_empty()?;
             if crypto::aead_open(&kek0[..], &wrap0, &aad_wrap_v3(m0, t0, p0, &vid0)).is_err() {
@@ -920,12 +1096,19 @@ impl VaultInner {
                 .dek
                 .as_ref()
                 .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))?;
-            let wrap = crypto::aead_seal(&kek[..], &nonce, dek.as_slice(), &aad_wrap_v3(m, t, p, &vid))?;
-            self.header.insert("hsalt".into(), Value::String(b64(&salt)));
-            self.header.insert("hm".into(), json!(m));
-            self.header.insert("ht".into(), json!(t));
-            self.header.insert("hp".into(), json!(p));
-            self.header.insert("hwrap".into(), Value::String(b64(&wrap)));
+            let wrap = crypto::aead_seal(
+                &kek[..],
+                &nonce,
+                dek.as_slice(),
+                &aad_wrap_v3(m, t, p, &vid),
+            )?;
+            self.header
+                .insert(slot_field(slot, "salt"), Value::String(b64(&salt)));
+            self.header.insert(slot_field(slot, "m"), json!(m));
+            self.header.insert(slot_field(slot, "t"), json!(t));
+            self.header.insert(slot_field(slot, "p"), json!(p));
+            self.header
+                .insert(slot_field(slot, "wrap"), Value::String(b64(&wrap)));
             return Ok(Some(Value::Object(self.header.clone()).to_string()));
         }
         let (m0, t0, p0) = self.params()?;
@@ -952,7 +1135,12 @@ impl VaultInner {
             .dek
             .as_ref()
             .ok_or_else(|| CoreError::Locked("vault is locked".to_string()))?;
-        let wrap = crypto::aead_seal(&kek[..], &nonce, dek.as_slice(), &aad_wrap_v3(m, t, p, &vid))?;
+        let wrap = crypto::aead_seal(
+            &kek[..],
+            &nonce,
+            dek.as_slice(),
+            &aad_wrap_v3(m, t, p, &vid),
+        )?;
         self.header.insert("wv".into(), json!(3));
         self.header.insert("salt".into(), Value::String(b64(&salt)));
         self.header.insert("m".into(), json!(m));
@@ -962,12 +1150,15 @@ impl VaultInner {
         Ok(Some(Value::Object(self.header.clone()).to_string()))
     }
 
-    /// Creates the hidden partition of a multi-layer vault: a SECOND, fully
-    /// independent key wrap (`hsalt`/`hm`/`ht`/`hp`/`hwrap`) plus an empty hidden
-    /// entry list (`hdata`). Needs the vault unlocked on the DECOY partition - the
-    /// decoy blob is re-sealed (rev bump + padding) in the same write. From now on
-    /// the decoy password opens the decoy entries, the new password opens the
-    /// hidden ones, and wrong passwords look identical for both.
+    /// Creates a hidden partition: claims the next free hidden slot (slot 1, then
+    /// slot 2 - what this session has already claimed it remembers in memory) and
+    /// replaces its filler with real, independent key material: a SECOND key wrap
+    /// plus an empty hidden entry list. Needs the vault unlocked on the DECOY
+    /// partition - the decoy blob is re-sealed (rev bump + padding) in the same
+    /// write. The dialog MUST warn that a hidden partition the user has created in
+    /// an earlier session cannot be detected here and would be replaced by this
+    /// claim (the file is built so that even the app cannot tell filler from a real
+    /// slot - that is the whole point).
     fn create_hidden_partition(
         &mut self,
         password: &str,
@@ -982,11 +1173,15 @@ impl VaultInner {
                 "unlock the standard partition first".to_string(),
             ));
         }
-        if self.header.contains_key("hwrap") {
-            return Err(CoreError::InvalidInput(
-                "hidden partition already exists".to_string(),
-            ));
-        }
+        // bring the file to the v5 slot layout first (fills missing slots)
+        self.ensure_slots()?;
+        let slot = (1..=SLOT_COUNT)
+            .find(|s| !self.claims.contains(s))
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "all hidden slots are already in use in this session".to_string(),
+                )
+            })?;
         let (m, t, p) = Self::params_for(maximum);
         let salt = self.random_salt()?;
         let vid = self.ensure_vault_id()?;
@@ -995,14 +1190,23 @@ impl VaultInner {
         self.fill_random(&mut dek_b_bytes)?;
         let dek_b = LockedBuf::from_vec(dek_b_bytes);
         let nonce = self.random_nonce()?;
-        let hwrap = crypto::aead_seal(
+        let slot_wrap = crypto::aead_seal(
             &kek[..],
             &nonce,
             dek_b.as_slice(),
             &aad_wrap_v3(m, t, p, &vid),
         )?;
-        let hrev = Self::opt_int(&self.header, "rev", 0);
-        let aad = format!("ironvault:v4:hdata:{vid}:{hrev}").into_bytes();
+        let rev = Self::opt_int(&self.header, "rev", 0);
+        self.header
+            .insert(slot_field(slot, "salt"), Value::String(b64(&salt)));
+        self.header.insert(slot_field(slot, "m"), json!(m));
+        self.header.insert(slot_field(slot, "t"), json!(t));
+        self.header.insert(slot_field(slot, "p"), json!(p));
+        self.header
+            .insert(slot_field(slot, "wrap"), Value::String(b64(&slot_wrap)));
+        self.header.insert(slot_field(slot, "dv"), json!(4));
+        self.header.insert(slot_field(slot, "rev"), json!(rev));
+        let aad = format!("ironvault:v4:hdata:{vid}:{rev}").into_bytes();
         let nonce2 = self.random_nonce()?;
         // pad the fresh, empty hidden list like every later hidden save
         let empty_len = 2usize; // "[]"
@@ -1012,41 +1216,183 @@ impl VaultInner {
         padded.extend_from_slice(&(empty_len as u32).to_be_bytes());
         padded.extend_from_slice(b"[]");
         padded.extend_from_slice(&noise);
-        let hdata = crypto::aead_seal(dek_b.as_slice(), &nonce2, &padded, &aad)?;
-        self.header.insert("pv".into(), json!(1));
-        self.header.insert("hsalt".into(), Value::String(b64(&salt)));
-        self.header.insert("hm".into(), json!(m));
-        self.header.insert("ht".into(), json!(t));
-        self.header.insert("hp".into(), json!(p));
-        self.header.insert("hwrap".into(), Value::String(b64(&hwrap)));
-        self.header.insert("hdata".into(), Value::String(b64(&hdata)));
-        self.header.insert("hdv".into(), json!(4));
-        self.header.insert("hrev".into(), json!(hrev));
+        let slot_data = crypto::aead_seal(dek_b.as_slice(), &nonce2, &padded, &aad)?;
+        self.header
+            .insert(slot_field(slot, "data"), Value::String(b64(&slot_data)));
+        self.header.insert("pv".into(), json!(2));
+        self.claims.push(slot);
         // re-seal the decoy partition in the same write (bumps rev, adds padding)
         self.seal_file()
     }
 
-    /// Removes the hidden partition (and its key material) from the header. The
-    /// decoy blob is not touched, so its entries and its password keep working.
-    /// Needs the vault unlocked on the DECOY partition - removal never happens from
-    /// inside the hidden session, so an unlocked hidden list cannot be re-sealed
-    /// over the decoy blob by mistake.
+    /// Removes a hidden partition.
+    ///  - From a DECOY session on a legacy `pv:1` file: the v4 behavior - the whole
+    ///    hidden layer (and its key material) is dropped, leaving a single-layer vault.
+    ///  - From a DECOY session on a v5 `pv:2` file: refused. The file deliberately
+    ///    does not reveal which slots are real, so the decoy session cannot know what
+    ///    it would be destroying.
+    ///  - From a HIDDEN session: replaces THIS session's own slot with fresh filler
+    ///    (indistinguishable from a never-used slot), locks the vault and returns the
+    ///    header text. The decoy partition and its entries are untouched.
     fn remove_hidden_partition(&mut self) -> Result<String, CoreError> {
-        if !self.header.contains_key("hwrap") {
-            return Err(CoreError::InvalidInput(
-                "no hidden partition".to_string(),
-            ));
+        match self.partition {
+            Partition::Slot(slot) => {
+                if !self.header.contains_key(&slot_field(slot, "wrap")) {
+                    return Err(CoreError::InvalidInput("no hidden partition".to_string()));
+                }
+                // refill THIS slot with filler; the active key no longer opens it
+                self.fill_slot(slot)?;
+                self.claims.retain(|&s| s != slot);
+                self.lock();
+                Ok(Value::Object(self.header.clone()).to_string())
+            }
+            Partition::Decoy => {
+                if !self.header.contains_key("hwrap") {
+                    return Err(CoreError::InvalidInput("no hidden partition".to_string()));
+                }
+                if Self::opt_int(&self.header, "pv", 0) >= 2 {
+                    return Err(CoreError::InvalidInput(
+                        "open the hidden partition and remove it from there".to_string(),
+                    ));
+                }
+                for k in [
+                    "pv", "hsalt", "hm", "ht", "hp", "hwrap", "hdata", "hdv", "hrev",
+                ] {
+                    self.header.remove(k);
+                }
+                self.claims.clear();
+                self.partition = Partition::Decoy;
+                Ok(Value::Object(self.header.clone()).to_string())
+            }
+        }
+    }
+
+    // ---- burn code (coercion-resistant destruction of the hidden layers) ----
+
+    /// Sets (or replaces) the burn code. Needs the vault unlocked on the DECOY
+    /// partition. The burn code is independent of the Secret Key, must NOT match any
+    /// existing password, and never opens anything: typed at the lock screen it
+    /// silently re-fills both hidden slots with fresh filler and reports an ordinary
+    /// wrong password.
+    fn set_burn_code(
+        &mut self,
+        password: &str,
+        secret_key: Option<&[u8]>,
+    ) -> Result<String, CoreError> {
+        if self.dek.is_none() {
+            return Err(CoreError::Locked("vault is locked".to_string()));
         }
         if self.partition != Partition::Decoy {
             return Err(CoreError::InvalidInput(
                 "unlock the standard partition first".to_string(),
             ));
         }
-        for k in ["pv", "hsalt", "hm", "ht", "hp", "hwrap", "hdata", "hdv", "hrev"] {
+        // the burn code must not match the master password or any slot password;
+        // the caller passes the SAME Secret Key it unlocks with, so Secret-Key-mode
+        // layers can be tested too (the tag itself stays Secret-Key free)
+        let opens = self.check_decoy_wrap(password, secret_key)?.is_some()
+            || (1..=SLOT_COUNT).any(|s| {
+                self.check_slot_wrap(s, password, secret_key)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+        if opens {
+            return Err(CoreError::InvalidInput(
+                "the burn code must differ from every existing password".to_string(),
+            ));
+        }
+        let (m, t, p) = self.params()?;
+        let salt = self.random_salt()?;
+        let vid = self.ensure_vault_id()?;
+        let kek = Self::derive_kek(password, &salt, m, t, p, None)?;
+        let nonce = self.random_nonce()?;
+        let tag = crypto::aead_seal(&kek[..], &nonce, BURN_MARKER, &aad_wrap_v3(m, t, p, &vid))?;
+        self.header
+            .insert("bsalt".into(), Value::String(b64(&salt)));
+        self.header.insert("bm".into(), json!(m));
+        self.header.insert("bt".into(), json!(t));
+        self.header.insert("bp".into(), json!(p));
+        self.header.insert("bwrap".into(), Value::String(b64(&tag)));
+        Ok(Value::Object(self.header.clone()).to_string())
+    }
+
+    /// Removes the burn code. Needs the vault unlocked on the DECOY partition.
+    fn remove_burn_code(&mut self) -> Result<String, CoreError> {
+        if self.dek.is_none() {
+            return Err(CoreError::Locked("vault is locked".to_string()));
+        }
+        for k in ["bsalt", "bm", "bt", "bp", "bwrap"] {
             self.header.remove(k);
         }
-        self.partition = Partition::Decoy;
         Ok(Value::Object(self.header.clone()).to_string())
+    }
+
+    /// Attempts the burn from the LOCKED state (the app calls this after a failed
+    /// unlock). Returns one of:
+    ///   - "opens_layer": the password DOES open the vault - the caller unlocks
+    ///     normally instead; never burn on a master-password typo.
+    ///   - "burned": the burn code matched; both hidden slots were re-filled with
+    ///     fresh filler, the decoy partition is untouched. The caller persists
+    ///     `header_json()` and reports an ordinary wrong password.
+    ///   - "no_match": neither an unlock password nor the burn code - the caller
+    ///     reports an ordinary wrong password. The three results are not
+    ///     distinguishable from the outside of the app.
+    fn burn_from_locked(
+        &mut self,
+        password: &str,
+        secret_key: Option<&[u8]>,
+    ) -> Result<String, CoreError> {
+        if self.dek.is_some() {
+            return Err(CoreError::InvalidInput(
+                "lock the vault before attempting a burn".to_string(),
+            ));
+        }
+        // never burn a password that actually opens something. The caller passes the
+        // Secret Key it tried to unlock with, so Secret-Key-mode layers can be tested
+        // here; WITHOUT a Secret Key this check is best-effort only (the app skips
+        // the burn attempt entirely in that situation).
+        if self.check_decoy_wrap(password, secret_key)?.is_some() {
+            return Ok("opens_layer".to_string());
+        }
+        for slot in 1..=SLOT_COUNT {
+            if self.check_slot_wrap(slot, password, secret_key)?.is_some() {
+                return Ok("opens_layer".to_string());
+            }
+        }
+        let Some(tag_b64) = self.header.get("bwrap").and_then(Value::as_str) else {
+            return Ok("no_match".to_string());
+        };
+        let (m, t, p) = match (
+            Self::opt_int(&self.header, "bm", 0),
+            Self::opt_int(&self.header, "bt", 0),
+            Self::opt_int(&self.header, "bp", 0),
+        ) {
+            (m, t, p) if m > 0 && t > 0 && p > 0 => (m as u32, t as u32, p as u32),
+            _ => return Ok("no_match".to_string()),
+        };
+        let salt = b64d(Self::req_str(&self.header, "bsalt")?)?;
+        let tag = b64d(tag_b64)?;
+        let kek = Self::derive_kek(password, &salt, m, t, p, None)?;
+        let vid = self.vault_id_or_empty()?;
+        let plain = match crypto::aead_open(&kek[..], &tag, &aad_wrap_v3(m, t, p, &vid)) {
+            Ok(p) => p,
+            Err(_) => return Ok("no_match".to_string()),
+        };
+        // constant-time marker comparison (subtle) - never give timing hints on
+        // secret-derived bytes
+        let matched = bool::from(plain.as_slice().ct_eq(BURN_MARKER));
+        if !matched {
+            return Ok("no_match".to_string());
+        }
+        // BURN: fresh filler into every hidden slot; decoy entries, password and
+        // the burn code itself stay. The write looks like any other save.
+        self.ensure_slots()?;
+        for slot in 1..=SLOT_COUNT {
+            self.fill_slot(slot)?;
+        }
+        self.claims.clear();
+        Ok("burned".to_string())
     }
 
     // ---- field-level access (passwords never leave the core in bulk) ----
@@ -1060,9 +1406,7 @@ impl VaultInner {
         let v: Value = serde_json::from_str(text)
             .map_err(|e| CoreError::Json(format!("entries are not valid JSON: {e}")))?;
         if !v.is_array() {
-            return Err(CoreError::Json(
-                "entries are not a JSON array".to_string(),
-            ));
+            return Err(CoreError::Json("entries are not a JSON array".to_string()));
         }
         Ok(v)
     }
@@ -1102,10 +1446,7 @@ impl VaultInner {
             return Ok(None);
         };
         if matches!(field, "password" | "totpSecret" | "notes") {
-            return Ok(e
-                .get(field)
-                .and_then(Value::as_str)
-                .map(str::to_owned));
+            return Ok(e.get(field).and_then(Value::as_str).map(str::to_owned));
         }
         if field == "passkeyPkcs8" {
             return Ok(e
@@ -1221,9 +1562,10 @@ impl VaultInner {
             let snapshot = history_item_of(e, now_ms());
             apply_history_item(e, &item);
             let mut new_hist = vec![snapshot];
-            new_hist.extend(hist.into_iter().filter(|h| {
-                h.get("time").and_then(Value::as_i64) != Some(time)
-            }));
+            new_hist.extend(
+                hist.into_iter()
+                    .filter(|h| h.get("time").and_then(Value::as_i64) != Some(time)),
+            );
             new_hist.truncate(10); // VaultStore.HISTORY_PER_ENTRY
             if let Some(eo) = e.as_object_mut() {
                 eo.insert("history".into(), Value::Array(new_hist));
@@ -1297,6 +1639,7 @@ impl VaultInner {
         drop_bio_fields(&mut h);
         self.lock();
         self.header = h;
+        self.claims.clear();
         Ok(Value::Object(self.header.clone()).to_string())
     }
 
@@ -1351,6 +1694,7 @@ impl CoreVault {
                 dek: None,
                 data: None,
                 partition: Partition::Decoy,
+                claims: Vec::new(),
                 test_rng: None,
             }),
         };
@@ -1387,7 +1731,11 @@ impl CoreVault {
     /// memory (the key is mlock'ed, see hardening.rs). Call `sealFile` right after
     /// and persist the returned header.
     #[uniffi::constructor]
-    pub fn create_new(password: String, secret_key: Vec<u8>, maximum: bool) -> Result<Self, CoreError> {
+    pub fn create_new(
+        password: String,
+        secret_key: Vec<u8>,
+        maximum: bool,
+    ) -> Result<Self, CoreError> {
         let password = Zeroizing::new(password);
         let secret_key = Zeroizing::new(secret_key);
         let (m, t, p) = VaultInner::params_for(maximum);
@@ -1413,15 +1761,20 @@ impl CoreVault {
         header.insert("t".into(), json!(t));
         header.insert("p".into(), json!(p));
         header.insert("wrap".into(), Value::String(b64(&wrap)));
-        Ok(Self {
+        let vault = Self {
             inner: Mutex::new(VaultInner {
                 header,
                 dek: Some(LockedBuf::from_vec(dek_bytes)),
                 data: Some(Zeroizing::new("[]".to_string())),
                 partition: Partition::Decoy,
+                claims: Vec::new(),
                 test_rng: None,
             }),
-        })
+        };
+        // v5 slot layout from birth: both hidden slots exist as filler from the first
+        // seal, so a fresh vault file never reveals that it has no hidden partition.
+        vault.with(|i| i.ensure_slots())?;
+        Ok(vault)
     }
 
     /// True for vaults that need a Secret Key (all new vaults).
@@ -1624,20 +1977,80 @@ impl CoreVault {
         }))
     }
 
-    // ---- multi-layer (decoy + hidden) partitions ----
+    // ---- multi-layer (decoy + hidden slots) partitions ----
 
-    /// The decryption layer currently open: "decoy" or "hidden". A single-layer
-    /// vault is always "decoy" (and also reports it while locked).
+    /// The decryption layer currently open: "decoy" or "hidden". A vault without a
+    /// hidden partition reports "decoy" (and also does while locked).
     pub fn active_partition(&self) -> String {
         self.with_plain(|i| match i.partition {
             Partition::Decoy => "decoy".to_string(),
-            Partition::Hidden => "hidden".to_string(),
+            Partition::Slot(_) => "hidden".to_string(),
         })
     }
 
-    /// True when this vault file contains a hidden partition (`hwrap` present).
+    /// Which hidden slot is currently open: -1 = decoy, otherwise 1 or 2. Lets the
+    /// app manage a slot ("remove THIS hidden partition") without the file ever
+    /// storing which slots are real.
+    pub fn active_slot_index(&self) -> i64 {
+        self.with_plain(|i| match i.partition {
+            Partition::Decoy => -1,
+            Partition::Slot(slot) => slot as i64,
+        })
+    }
+
+    /// True when this vault file carries hidden-slot key material (`hwrap` / `h2wrap`
+    /// present). Since v5 vaults ALWAYS carry both slots (fillers included), this is
+    /// about the format, not about whether a real hidden partition exists - the file
+    /// deliberately cannot answer that question.
     pub fn has_hidden_partition(&self) -> bool {
-        self.with_plain(|i| i.header.contains_key("hwrap"))
+        self.with_plain(|i| i.header.contains_key("hwrap") || i.header.contains_key("h2wrap"))
+    }
+
+    /// The slot-layout version of this file: 0 = single-layer v4 (no hidden slots),
+    /// 1 = legacy v4 multi-layer (ONE hidden layer in the `h*` fields), 2 = the v5
+    /// slot layout (both slots always present, fillers included). Lets the app's
+    /// settings UI offer the right management actions for the file it actually has.
+    pub fn slots_version(&self) -> i64 {
+        self.with_plain(|i| VaultInner::opt_int(&i.header, "pv", 0))
+    }
+
+    /// True when the file carries a burn code (the caller also needs it for the
+    /// lock-screen flow).
+    pub fn has_burn_code(&self) -> bool {
+        self.with_plain(|i| i.header.contains_key("bwrap"))
+    }
+
+    /// Sets (or replaces) the burn code; needs the vault unlocked on the decoy
+    /// partition, with the SAME Secret Key the unlock uses (so the "must differ from
+    /// every existing password" check can see Secret-Key-mode layers). Returns the
+    /// header text the app must persist.
+    pub fn set_burn_code(
+        &self,
+        password: String,
+        secret_key: Option<Vec<u8>>,
+    ) -> Result<String, CoreError> {
+        let password = Zeroizing::new(password);
+        let secret_key = secret_key.map(Zeroizing::new);
+        self.with(|i| i.set_burn_code(&password, secret_key.as_ref().map(|z| z.as_slice())))
+    }
+
+    /// Removes the burn code. Returns the header text the app must persist.
+    pub fn remove_burn_code(&self) -> Result<String, CoreError> {
+        self.with(|i| i.remove_burn_code())
+    }
+
+    /// Attempts the burn from the LOCKED state (the app calls this after a failed
+    /// unlock, passing the SAME Secret Key it tried): "burned" (persist header_json,
+    /// report an ordinary wrong password), "opens_layer" (the password unlocks
+    /// normally), or "no_match" (ordinary wrong password).
+    pub fn burn_from_locked(
+        &self,
+        password: String,
+        secret_key: Option<Vec<u8>>,
+    ) -> Result<String, CoreError> {
+        let password = Zeroizing::new(password);
+        let secret_key = secret_key.map(Zeroizing::new);
+        self.with(|i| i.burn_from_locked(&password, secret_key.as_ref().map(|z| z.as_slice())))
     }
 
     /// Creates the hidden partition (see the module docs). Needs the vault unlocked

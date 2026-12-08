@@ -152,6 +152,45 @@ class VaultController(private val activity: FragmentActivity) {
     var hasHiddenPartition by mutableStateOf(false)
         private set
 
+    /** True when the vault file carries a burn code (duress passphrase). */
+    var hasBurnCode by mutableStateOf(false)
+        private set
+
+    /** Which hidden slot is open right now (-1 = decoy). Lets the UI manage "THIS hidden partition". */
+    val activeSlotIndex: Int get() = store.activeSlotIndex()
+
+    /** The file's slot-layout version: 0 = single-layer v4, 1 = legacy pv:1, 2 = v5 slots. */
+    var slotsVersion by mutableStateOf(store.slotsVersion())
+        private set
+
+    /**
+     * Hostile-environment warnings (ADB on, screen readers, third-party keyboard).
+     * Refreshed on every resume; never requires a permission.
+     */
+    var envWarnings by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /** Paranoid mode: refuse to reveal secrets while a screen-reading accessibility service is on. */
+    var paranoidOn by mutableStateOf(prefs.getBoolean("paranoid_env", false))
+
+    /** Shake-to-panic: lock + wipe clipboard + close the app when the phone is shaken hard. */
+    var panicShakeOn by mutableStateOf(prefs.getBoolean("panic_shake", true))
+
+    fun refreshEnvWatch() {
+        envWarnings = EnvWatch.report(activity).warnings(paranoidOn)
+    }
+
+    fun updateParanoidEnv(on: Boolean) {
+        paranoidOn = on
+        prefs.edit().putBoolean("paranoid_env", on).apply()
+        refreshEnvWatch()
+    }
+
+    fun updatePanicShake(on: Boolean) {
+        panicShakeOn = on
+        prefs.edit().putBoolean("panic_shake", on).apply()
+    }
+
     /** Set while a system file picker is open, so the vault doesn't lock itself. */
     var suppressLock = false
     var exportHook: (String) -> Unit = {}
@@ -388,6 +427,11 @@ class VaultController(private val activity: FragmentActivity) {
                     if (vaultSwapDetected()) warnAboutSwappedVault() else rememberVaultIdentity()
                     route = Route.Home
                 } else {
+                    // The burn attempt runs BEFORE the lockout bookkeeping and must be
+                    // invisible: a burned attempt looks exactly like this wrong password.
+                    withContext(Dispatchers.Default) {
+                        store.burnAttempt(chars, sk)
+                    }
                     wrongAttempt()
                     val w = remainingLockSeconds()
                     errorMsg = if (usesSk) "Wrong master password or Secret Key." else "Wrong master password."
@@ -415,6 +459,8 @@ class VaultController(private val activity: FragmentActivity) {
         errorMsg = null
         gate = null
         gateError = null
+        gatePwHash?.fill(0)
+        gatePwHash = null
         totpUnlocked = false
         TotpWidgetBus.clear()
         TotpWidgetProvider.requestUpdate(activity)
@@ -422,12 +468,33 @@ class VaultController(private val activity: FragmentActivity) {
         if (store.fileExists()) route = Route.Locked
     }
 
+    /**
+     * Panic: the "someone is walking toward me" moment. Wipes the clipboard, locks
+     * the vault (keys and decrypted entries are zeroized inside the core) and closes
+     * the app. Nothing is deleted - the vault reopens normally with the password.
+     * Triggered by the shake gesture (MainActivity) while [panicShakeOn] is set.
+     */
+    fun panic() {
+        try {
+            handler.removeCallbacks(clearClip)
+            activity.getSystemService(ClipboardManager::class.java).clearPrimaryClip()
+            copiedText = null
+        } catch (e: Exception) {
+            // best effort
+        }
+        lock()
+        toast("Panic - locked")
+        activity.finishAffinity()
+    }
+
     /** Refreshes the Compose-visible state from the store (metadata list + TOTP keys + partition). */
     private fun reloadFromStore() {
-        reloadFromStore()
+        entries = store.entries.toList()
         totpSecrets = store.totpSecrets()
         activePartition = store.activePartition()
         hasHiddenPartition = store.hasHiddenPartition()
+        hasBurnCode = store.hasBurnCode()
+        slotsVersion = store.slotsVersion()
     }
 
     /** Shared bookkeeping after any successful unlock (purge old trash, refresh the widget). */
@@ -562,7 +629,12 @@ class VaultController(private val activity: FragmentActivity) {
      * `cf:<fieldId>`, `attachment:<attId>`) - fetched from the core at the moment
      * the UI shows or copies it. Kotlin mode reads the in-memory entry.
      */
-    fun revealField(id: String, field: String): String? = store.revealField(id, field)
+    fun revealField(id: String, field: String): String? {
+        // paranoid environment mode: a screen-reading accessibility service is
+        // enabled - refuse to hand out secrets at all (shown as ordinary bullets)
+        if (paranoidOn && EnvWatch.report(activity).screenReaders.isNotEmpty()) return null
+        return store.revealField(id, field)
+    }
 
     /** Fully materialized copies for explicit bulk operations (export, health, duplicates). */
     fun fullEntries(): List<Entry> = store.entriesFull()
@@ -827,20 +899,83 @@ class VaultController(private val activity: FragmentActivity) {
         return null
     }
 
-    /** Removes the hidden partition (its entries are lost). Returns null on success, an error otherwise. */
+    /** Removes THIS session's hidden partition (from the hidden session), or a legacy
+     * v4 hidden partition from the decoy session. Its entries are lost. Returns null
+     * on success, an error otherwise. */
     fun removeHiddenPartition(): String? {
         if (busy) return "Another operation is still running."
-        if (activePartition != "decoy") return "Unlock the vault with the standard password first."
+        if (activePartition != "decoy" && activePartition != "hidden") {
+            return "Unlock the vault first."
+        }
+        val fromHidden = activePartition == "hidden"
         busy = true
         scope.launch {
             try {
                 val ok = withContext(Dispatchers.Default) { store.removeHiddenPartition() }
                 if (ok) {
                     reloadFromStore()
-                    toast("Hidden partition removed")
+                    if (fromHidden) {
+                        // the core locked the vault after refilling the slot with filler
+                        toast("This hidden partition is gone - it is now an indistinguishable empty slot")
+                    } else {
+                        toast("Hidden partition removed")
+                    }
                 } else {
                     toast("Couldn't remove the hidden partition")
                 }
+            } finally {
+                busy = false
+            }
+        }
+        return null
+    }
+
+    // ---------- burn code (duress passphrase) ----------
+
+    /**
+     * Sets (or replaces) the burn code from the DECOY session. The burn code must
+     * differ from every existing password (the core checks what it can without the
+     * Secret Key; the UI additionally refuses the current master password typed in
+     * the step-up gate).
+     */
+    fun setBurnCode(candidate: String, confirm: String): String? {
+        if (busy) return "Another operation is still running."
+        if (activePartition != "decoy") return "Switch back to the standard password first."
+        if (candidate.length < 12) return "Use at least 12 characters for the burn code."
+        if (candidate != confirm) return "The two passphrases don't match."
+        gatePwHash?.let {
+            if (java.security.MessageDigest.isEqual(sha256(candidate.toByteArray(Charsets.UTF_8)), it)) {
+                return "The burn code must differ from your master password."
+            }
+        }
+        busy = true
+        scope.launch {
+            try {
+                val sk = sessionSk
+                val ok = withContext(Dispatchers.Default) { store.setBurnCode(candidate.toCharArray(), sk) }
+                reloadFromStore()
+                if (ok) {
+                    toast("Burn code set. Typing it at the lock screen silently destroys every hidden partition.")
+                } else {
+                    errorMsg = "Couldn't set the burn code (the native core is required)."
+                }
+            } finally {
+                busy = false
+            }
+        }
+        return null
+    }
+
+    /** Removes the burn code (decoy session). */
+    fun removeBurnCode(): String? {
+        if (busy) return "Another operation is still running."
+        if (activePartition != "decoy") return "Switch back to the standard password first."
+        busy = true
+        scope.launch {
+            try {
+                val ok = withContext(Dispatchers.Default) { store.removeBurnCode() }
+                reloadFromStore()
+                if (ok) toast("Burn code removed") else errorMsg = "Couldn't remove the burn code."
             } finally {
                 busy = false
             }
@@ -1037,6 +1172,7 @@ class VaultController(private val activity: FragmentActivity) {
                     attemptsCleared()
                     gate = null
                     gateError = null
+                    gatePwHash = sha256(pw.toByteArray(Charsets.UTF_8))
                     runGated(action)
                 } else {
                     wrongAttempt()
@@ -1068,6 +1204,16 @@ class VaultController(private val activity: FragmentActivity) {
             GateAction.TOTP_REVEAL -> totpUnlocked = true
         }
     }
+
+    /**
+     * SHA-256 of the master password the step-up gate last verified. Lets the
+     * burn-code dialog refuse "same as master password" without ever storing the
+     * master password itself. Wiped on lock.
+     */
+    private var gatePwHash: ByteArray? = null
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
 
     /** Set when the change-password dialog may open (after the gate verified the current password). */
     var gateAfterChangePassword by mutableStateOf(false)

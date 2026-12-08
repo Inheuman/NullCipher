@@ -19,6 +19,8 @@ hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
 zeroize = "1"
+# constant-time byte comparison for secret-derived values (the burn marker)
+subtle = { version = "2", default-features = false }
 base64 = "0.22"
 getrandom = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -39,3 +41,13 @@ required-features = ["bindgen"]
 # Argon2 at 64-128 MiB is unusably slow in an unoptimized debug build.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Release hardening for the shipped core: overflow checks stay on in release
+# (integer overflow in crypto/envelope code must panic, not wrap), one codegen
+# unit + thin LTO for a compact, audit-friendly binary. Panic strategy stays
+# `unwind` ON PURPOSE: unwinding runs the zeroize Drop impls, so a panic still
+# wipes key material; `panic = "abort"` would skip them.
+[profile.release]
+overflow-checks = true
+codegen-units = 1
+lto = "thin"

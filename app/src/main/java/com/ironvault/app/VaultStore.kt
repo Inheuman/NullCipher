@@ -604,8 +604,14 @@ class VaultStore(private val file: File) {
     }
 
     /**
-     * Removes the hidden partition. Must be called while unlocked with the DECOY
-     * password (the hidden entries become unrecoverable - the caller confirms that).
+     * Removes a hidden partition.
+     *
+     * DECOY session on a legacy pv:1 file: drops the whole v4 hidden layer (the
+     * caller confirms). DECOY session on a v5 slot file: refused by the core (the
+     * file deliberately cannot tell filler slots from real ones). HIDDEN session:
+     * the core refills THIS session's own slot with fresh filler and locks the
+     * vault - so after a successful call the session may be locked and the entries
+     * list is simply emptied.
      */
     fun removeHiddenPartition(): Boolean {
         if (!native) return false
@@ -613,10 +619,98 @@ class VaultStore(private val file: File) {
         if (!nativeUnlocked) return false
         return try {
             writeText(cv.removeHiddenPartition())
-            loadEntriesFromCore()
+            try {
+                loadEntriesFromCore()
+            } catch (e: Exception) {
+                // the core locked the vault (hidden session removed its own slot)
+                nativeUnlocked = false
+                entries = mutableListOf()
+            }
             true
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /** Which hidden slot is currently open (-1 = decoy / none). Native core only. */
+    fun activeSlotIndex(): Int =
+        if (native) (core?.activeSlotIndex() ?: -1L).toInt() else -1
+
+    /** The file's slot-layout version: 0 = single-layer v4, 1 = legacy pv:1, 2 = v5 slots. */
+    fun slotsVersion(): Int =
+        if (native) (core?.slotsVersion() ?: 0L).toInt() else 0
+
+    // ------------------------------ burn code ------------------------------
+    // A third, independent password typed at the lock screen. It never opens
+    // anything: entering it silently re-fills BOTH hidden slots with fresh filler
+    // (the decoy partition is untouched) and the UI reports an ordinary wrong
+    // password, so coercion cannot tell a burned attempt from a typo.
+
+    /** True when the vault file carries a burn code. */
+    fun hasBurnCode(): Boolean =
+        if (native) core?.hasBurnCode() ?: false else false
+
+    /**
+     * Sets (or replaces) the burn code. Must be called while unlocked with the
+     * DECOY password; `secretKey` is the SAME Secret Key the unlock uses, so the
+     * core can verify the burn code differs from every existing password. The
+     * burn code itself is Secret-Key free (it still works if the Secret Key is lost).
+     */
+    fun setBurnCode(password: CharArray, secretKey: ByteArray?): Boolean {
+        if (!native) return false
+        val cv = core ?: return false
+        if (!nativeUnlocked) return false
+        val pw = password.clone()
+        return try {
+            writeText(cv.setBurnCode(String(pw), secretKey))
+            true
+        } catch (e: Exception) {
+            false
+        } finally {
+            pw.fill('\u0000')
+        }
+    }
+
+    /** Removes the burn code again (decoy session). */
+    fun removeBurnCode(): Boolean {
+        if (!native) return false
+        val cv = core ?: return false
+        if (!nativeUnlocked) return false
+        return try {
+            writeText(cv.removeBurnCode())
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Burn attempt from the LOCKED state, after a failed unlock. Returns true when
+     * the vault was burned (the new header was persisted); any other outcome
+     * ("opens_layer" = it was actually the master password, "no_match" = neither)
+     * returns false and leaves the file untouched.
+     *
+     * Secret-Key vaults WITHOUT a Secret Key at hand skip the attempt entirely:
+     * the core's opens-layer pre-check cannot see Secret-Key-mode layers without
+     * it, and burning on a hidden-password typo would be worse than not burning.
+     */
+    fun burnAttempt(password: CharArray, secretKey: ByteArray?): Boolean {
+        if (!native) return false
+        val cv = core ?: return false
+        if (usesSecretKey() && secretKey == null) return false
+        val pw = password.clone()
+        return try {
+            val result = cv.burnFromLocked(String(pw), secretKey)
+            if (result == "burned") {
+                writeText(cv.headerJson())
+                true
+            } else {
+                false
+            }
+        } catch (e: Exception) {
+            false
+        } finally {
+            pw.fill('\u0000')
         }
     }
 

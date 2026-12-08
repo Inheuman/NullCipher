@@ -1,5 +1,9 @@
 package com.ironvault.app
 
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -18,6 +22,54 @@ import androidx.fragment.app.FragmentActivity
 
 class MainActivity : FragmentActivity() {
     private lateinit var c: VaultController
+
+    /**
+     * Shake-to-panic: two hard acceleration spikes within a short window trigger
+     * [VaultController.panic] (clipboard wiped, vault locked, app closed). This is
+     * the "someone is walking toward me" gesture - nothing is deleted.
+     */
+    private val shakeListener = object : SensorEventListener {
+        private var firstSpikeAt = 0L
+        override fun onSensorChanged(event: SensorEvent) {
+            val g = 9.81f
+            val x = event.values[0] / g
+            val y = event.values[1] / g
+            val z = event.values[2] / g
+            val force = Math.sqrt((x * x + y * y + z * z).toDouble())
+            if (force > PANIC_SHAKE_FORCE) {
+                val now = System.currentTimeMillis()
+                if (now - firstSpikeAt < PANIC_SHAKE_WINDOW_MS && ::c.isInitialized) {
+                    firstSpikeAt = 0L
+                    c.panic()
+                } else {
+                    firstSpikeAt = now
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun startShakeWatch() {
+        val sm = getSystemService(SENSOR_SERVICE) as? SensorManager ?: return
+        val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        sm.registerListener(shakeListener, accel, SensorManager.SENSOR_DELAY_GAME)
+    }
+
+    private fun stopShakeWatch() {
+        try {
+            (getSystemService(SENSOR_SERVICE) as? SensorManager)?.unregisterListener(shakeListener)
+        } catch (e: Exception) {
+            // best effort
+        }
+    }
+
+    private companion object {
+        /** Gravity multiples that count as a "hard shake" spike. */
+        const val PANIC_SHAKE_FORCE = 4.0
+        /** Two spikes within this window trigger the panic. */
+        const val PANIC_SHAKE_WINDOW_MS = 600L
+    }
 
     private val exportLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -116,6 +168,20 @@ class MainActivity : FragmentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             decor.setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
         }
+        // no task-switcher thumbnail either (FLAG_SECURE already blanks it; this
+        // removes the screenshot machinery entirely, Android 12+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            window.setRecentsScreenshotEnabled(false)
+        }
+        // if anything starts capturing the screen anyway (a projection the system
+        // allows), lock immediately - belt and braces on top of FLAG_SECURE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            window.addOnScreenCaptureCallback(
+                androidx.core.content.ContextCompat.getMainExecutor(this)
+            ) {
+                if (::c.isInitialized && !c.suppressLock) c.lock()
+            }
+        }
     }
 
     // Every touch / key press counts as activity for the inactivity timeout.
@@ -135,13 +201,17 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         if (::c.isInitialized) {
             c.checkInactivity()
+            c.refreshEnvWatch()
             startNfcUnlockIfArmed()
+            // the shake gesture only listens while the app is on screen
+            if (c.panicShakeOn) startShakeWatch()
         }
     }
 
     override fun onPause() {
         super.onPause()
         if (::c.isInitialized) YubiKeyReader.stop(this)
+        stopShakeWatch()
     }
 
     /**

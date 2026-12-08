@@ -26,6 +26,10 @@
 //!
 //! Exposed over UniFFI; see `docs/ANDROID_INTEGRATION.md` in the repository.
 
+// No unsafe code anywhere in the core EXCEPT the deliberately-audited syscall layer
+// in hardening.rs (mlock/memfd/seccomp), which opts back in at the top of the file.
+#![deny(unsafe_code)]
+
 mod autofill;
 mod crypto;
 mod error;
@@ -42,6 +46,10 @@ pub use autofill::{
 };
 pub use crypto::{aead_open, aead_seal, derive_key, mix_keys, KEY_LEN, NONCE_LEN};
 pub use error::CoreError;
+/// Test-support: the raw seccomp deny-list installer (see hardening.rs - filters are
+/// per-thread, so tests install it on their own thread). Not part of the FFI surface.
+#[doc(hidden)]
+pub use hardening::install_seccomp_deny_list;
 pub use hardening::{harden, LockedBuf};
 pub use kit::{kit_is_kit_file, kit_open, kit_seal};
 pub use totp::{

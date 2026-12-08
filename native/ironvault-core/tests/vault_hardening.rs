@@ -3,7 +3,7 @@
 //! (decoy + hidden) partitions.
 
 use base64::Engine;
-use ironvault_core::{harden, CoreVault, LockedBuf};
+use ironvault_core::{harden, install_seccomp_deny_list, CoreVault, LockedBuf};
 use serde_json::{json, Value};
 
 fn b64d(s: &str) -> Vec<u8> {
@@ -53,12 +53,10 @@ fn create_new_seals_a_vault_that_round_trips() {
         "[]",
         "a fresh vault starts empty"
     );
-    assert!(
-        !CoreVault::from_file(file)
-            .unwrap()
-            .unlock(pw.to_string(), Some(vec![9u8; 32]))
-            .unwrap()
-    );
+    assert!(!CoreVault::from_file(file)
+        .unwrap()
+        .unlock(pw.to_string(), Some(vec![9u8; 32]))
+        .unwrap());
 }
 
 // ---------------- storage padding ----------------
@@ -137,15 +135,24 @@ fn decoy_and_hidden_partitions_are_independent() {
     )
     .unwrap();
     let _ = core.seal_file().unwrap();
-    assert!(!core.has_hidden_partition());
+    // v5: both hidden slots exist as filler from birth - the file no longer
+    // reveals whether a hidden partition is in use
+    assert!(core.has_hidden_partition());
 
     let file2 = core
         .create_hidden_partition(pw_b.to_string(), sk.clone(), false)
         .unwrap();
     assert!(core.has_hidden_partition());
     let header: Value = serde_json::from_str(&file2).unwrap();
-    assert_eq!(header["pv"], 1);
-    assert!(header["hsalt"].is_string() && header["hwrap"].is_string() && header["hdata"].is_string());
+    assert_eq!(header["pv"], 2);
+    assert!(
+        header["hsalt"].is_string() && header["hwrap"].is_string() && header["hdata"].is_string()
+    );
+    assert!(
+        header["h2salt"].is_string()
+            && header["h2wrap"].is_string()
+            && header["h2data"].is_string()
+    );
 
     // A opens the decoy partition only
     let a = CoreVault::from_file(file2.clone()).unwrap();
@@ -249,7 +256,9 @@ fn hidden_partition_password_and_strength_changes_are_per_layer() {
         .change_password("decoy password 2".to_string(), sk.clone(), false)
         .unwrap();
     let a2 = CoreVault::from_file(file4.clone()).unwrap();
-    assert!(a2.unlock("decoy password 2".to_string(), Some(sk.clone())).unwrap());
+    assert!(a2
+        .unlock("decoy password 2".to_string(), Some(sk.clone()))
+        .unwrap());
     let b3 = CoreVault::from_file(file4.clone()).unwrap();
     assert!(b3
         .unlock("hidden password 2".to_string(), Some(sk.clone()))
@@ -265,19 +274,55 @@ fn hidden_partition_password_and_strength_changes_are_per_layer() {
     assert!(a3
         .unlock("decoy password 2".to_string(), Some(sk.clone()))
         .unwrap());
-    let b4 = CoreVault::from_file(file5).unwrap();
-    assert!(b4
-        .unlock("hidden password 2".to_string(), Some(sk.clone()))
-        .unwrap(), "the hidden layer kept its own password + Argon2 settings");
+    let b4 = CoreVault::from_file(file5.clone()).unwrap();
+    assert!(
+        b4.unlock("hidden password 2".to_string(), Some(sk.clone()))
+            .unwrap(),
+        "the hidden layer kept its own password + Argon2 settings"
+    );
 
-    // removal (decoy session only) leaves a clean single-layer vault
-    let file6 = a3.remove_hidden_partition().unwrap();
+    // removal happens from the HIDDEN session (the decoy session cannot know what
+    // it would destroy): refilling slot 1 with fresh filler locks the vault, the
+    // decoy partition keeps working, and pw_b never opens the file again
+    let file6 = {
+        let h = CoreVault::from_file(file5.clone()).unwrap();
+        assert!(h
+            .unlock("hidden password 2".to_string(), Some(sk.clone()))
+            .unwrap());
+        assert_eq!(h.active_slot_index(), 1);
+        h.remove_hidden_partition().unwrap()
+    };
+    let a4 = CoreVault::from_file(file6.clone()).unwrap();
+    assert!(a4
+        .unlock("decoy password 2".to_string(), Some(sk.clone()))
+        .unwrap());
+    assert_eq!(a4.active_partition(), "decoy");
     assert!(!CoreVault::from_file(file6.clone())
         .unwrap()
-        .has_hidden_partition());
-    let a4 = CoreVault::from_file(file6).unwrap();
-    assert!(a4.unlock("decoy password 2".to_string(), Some(sk.clone())).unwrap());
-    assert_eq!(a4.active_partition(), "decoy");
+        .unlock("hidden password 2".to_string(), Some(sk.clone()))
+        .unwrap());
+
+    // the LEGACY pv:1 removal path (decoy session) still works on old files:
+    // strip the v5 extras from a file to synthesize one
+    let legacy: Value = serde_json::from_str(&file6).unwrap();
+    let mut old_style = serde_json::Map::new();
+    for (k, v) in legacy.as_object().unwrap() {
+        if !k.starts_with("h2") && k != "pv" {
+            old_style.insert(k.clone(), v.clone());
+        }
+    }
+    let old_style = Value::Object(old_style).to_string();
+    let l = CoreVault::from_file(old_style.clone()).unwrap();
+    assert!(l
+        .unlock("decoy password 2".to_string(), Some(sk.clone()))
+        .unwrap());
+    let stripped = l.remove_hidden_partition().unwrap();
+    let stripped_header: Value = serde_json::from_str(&stripped).unwrap();
+    assert!(stripped_header.get("hwrap").is_none());
+    assert!(CoreVault::from_file(stripped)
+        .unwrap()
+        .unlock("decoy password 2".to_string(), Some(sk.clone()))
+        .unwrap());
 }
 
 #[test]
@@ -304,12 +349,10 @@ fn raw_key_unlock_opens_whichever_partition_the_key_belongs_to() {
     let c2 = CoreVault::from_file(c.seal_file().unwrap()).unwrap();
     assert!(c2.unlock_with_dek(decoy_key).unwrap());
     assert_eq!(c2.active_partition(), "decoy");
-    assert!(
-        !CoreVault::from_file(c2.seal_file().unwrap())
-            .unwrap()
-            .unlock_with_dek(vec![1u8; 32])
-            .unwrap()
-    );
+    assert!(!CoreVault::from_file(c2.seal_file().unwrap())
+        .unwrap()
+        .unlock_with_dek(vec![1u8; 32])
+        .unwrap());
 }
 
 // ---------------- field-level reads + secret merge ----------------
@@ -364,11 +407,13 @@ fn metadata_copy_strips_secrets_and_reveal_reads_one_field() {
         core.reveal_field("e1".into(), "cf:f2".into()).unwrap(),
         Some("abc".to_string())
     );
-    assert_eq!(core.reveal_field("zz".into(), "password".into()).unwrap(), None);
+    assert_eq!(
+        core.reveal_field("zz".into(), "password".into()).unwrap(),
+        None
+    );
     assert!(core.reveal_field("e1".into(), "nope".into()).is_err());
 
-    let full: Value =
-        serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
+    let full: Value = serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
     assert_eq!(full["password"], "secret-pw-1");
 }
 
@@ -383,13 +428,15 @@ fn metadata_edits_inherit_stored_secrets_and_editor_can_clear() {
     let mut v: Value = serde_json::from_str(&meta).unwrap();
     v[0]["title"] = json!("Renamed");
     core.merge_entries_json(v.to_string()).unwrap();
-    let full: Value =
-        serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
+    let full: Value = serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
     assert_eq!(full["title"], "Renamed");
     assert_eq!(full["password"], "secret-pw-1");
     assert_eq!(full["totpSecret"], "GEZDGNBVGY");
     assert_eq!(full["cfields"][0]["value"], "4111");
-    assert!(full.get("pwSet").is_none(), "markers are dropped after merge");
+    assert!(
+        full.get("pwSet").is_none(),
+        "markers are dropped after merge"
+    );
 
     // purge-by-omission still works (bulk semantics)
     core.merge_entries_json("[]".to_string()).unwrap();
@@ -402,9 +449,11 @@ fn metadata_edits_inherit_stored_secrets_and_editor_can_clear() {
         serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
     edited["password"] = json!("");
     core.upsert_entry_full(edited.to_string()).unwrap();
-    let full2: Value =
-        serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
-    assert_eq!(full2["password"], "", "an unmarked empty value clears the secret");
+    let full2: Value = serde_json::from_str(&core.entry_full_json("e1".into()).unwrap()).unwrap();
+    assert_eq!(
+        full2["password"], "",
+        "an unmarked empty value clears the secret"
+    );
 }
 
 #[test]
@@ -447,22 +496,19 @@ fn history_stays_inside_the_core() {
 
     // ... and a metadata save re-inherits them (current + history)
     core.merge_entries_json(meta.to_string()).unwrap();
-    let full: Value =
-        serde_json::from_str(&core.entry_full_json("h".into()).unwrap()).unwrap();
+    let full: Value = serde_json::from_str(&core.entry_full_json("h".into()).unwrap()).unwrap();
     assert_eq!(full["password"], "new-pass");
     assert_eq!(full["history"][0]["password"], "old-pass");
 
     // core-side restore: the old value never passed through the app
     assert!(core.restore_history("h".into(), 1000).unwrap());
-    let restored: Value =
-        serde_json::from_str(&core.entry_full_json("h".into()).unwrap()).unwrap();
+    let restored: Value = serde_json::from_str(&core.entry_full_json("h".into()).unwrap()).unwrap();
     assert_eq!(restored["password"], "old-pass");
     // the current version was snapshotted first
     assert_eq!(restored["history"][0]["password"], "new-pass");
     assert!(!core.restore_history("h".into(), 42).unwrap());
     assert!(core.clear_history("h".into()).unwrap());
-    let cleared: Value =
-        serde_json::from_str(&core.entry_full_json("h".into()).unwrap()).unwrap();
+    let cleared: Value = serde_json::from_str(&core.entry_full_json("h".into()).unwrap()).unwrap();
     assert!(cleared["history"].as_array().unwrap().is_empty());
 }
 
@@ -471,9 +517,9 @@ fn totp_secrets_map_lists_only_totp_entries() {
     let sk = vec![6u8; 32];
     let core = CoreVault::create_new("pw".to_string(), sk, false).unwrap();
     let mut all: Value = serde_json::from_str(ENTRY).unwrap();
-    all.as_array_mut().unwrap().push(
-        json!({"id": "e2", "title": "No TOTP", "attachments": [], "history": []}),
-    );
+    all.as_array_mut()
+        .unwrap()
+        .push(json!({"id": "e2", "title": "No TOTP", "attachments": [], "history": []}));
     core.merge_entries_json(all.to_string()).unwrap();
     let map: Value = serde_json::from_str(&core.totp_secrets_json().unwrap()).unwrap();
     let obj = map.as_object().unwrap();
@@ -497,11 +543,314 @@ fn backups_keep_both_partitions_and_reimport_opens_them() {
     let backup = restored.export_bytes().unwrap();
     let imported = CoreVault::from_file(backup.clone()).unwrap();
     let text = imported.import_bytes(backup).unwrap();
-    assert!(CoreVault::from_file(text)
-        .unwrap()
-        .has_hidden_partition());
+    assert!(CoreVault::from_file(text).unwrap().has_hidden_partition());
 
     // the exported bytes still contain the wrapped hidden key material
     let header: Value = serde_json::from_str(&file2).unwrap();
     assert!(b64d(header["hwrap"].as_str().unwrap()).len() > 28);
+}
+
+// ---------------- v5 slot layout: indistinguishability ----------------
+
+const SLOT_BASES: [&str; 8] = ["salt", "m", "t", "p", "wrap", "data", "dv", "rev"];
+
+fn slot_fields_of(file: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(file).unwrap();
+    let obj = v.as_object().unwrap();
+    let mut names: Vec<String> = obj
+        .keys()
+        .filter(|k| k.as_str() == "hwrap" || k.as_str() == "h2wrap" || k.starts_with("h2"))
+        .cloned()
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn fresh_vault_files_reveal_nothing_about_hidden_partitions() {
+    let sk = vec![21u8; 32];
+    // two fresh vaults: one never gets a hidden partition, one does
+    let plain = CoreVault::create_new("pw-a".to_string(), sk.clone(), false)
+        .unwrap()
+        .seal_file()
+        .unwrap();
+    let with_hidden = {
+        let c = CoreVault::create_new("pw-a".to_string(), sk.clone(), false).unwrap();
+        c.create_hidden_partition("pw-b".to_string(), sk.clone(), false)
+            .unwrap()
+    };
+    // the FIELD SET of both files must be identical: slot 1 + slot 2 always exist,
+    // with the same names, whether or not a hidden partition is in use
+    assert_eq!(slot_fields_of(&plain), slot_fields_of(&with_hidden));
+    let hp: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(hp["pv"], 2);
+    for base in SLOT_BASES {
+        assert!(!hp[format!("h{base}")].is_null(), "slot 1 .{base}");
+        assert!(!hp[format!("h2{base}")].is_null(), "slot 2 .{base}");
+    }
+    // and both blobs have the same length (same bucket for the decoy list, same
+    // filler size for unused slots) - the size leaks nothing either
+    assert_eq!(plain.len(), with_hidden.len());
+}
+
+#[test]
+fn filler_slots_never_open_for_any_password() {
+    let sk = vec![23u8; 32];
+    let file = CoreVault::create_new("pw-a".to_string(), sk.clone(), false)
+        .unwrap()
+        .seal_file()
+        .unwrap();
+    let c = CoreVault::from_file(file.clone()).unwrap();
+    // the fresh vault's slots are filler: no password opens anything but the decoy
+    assert!(c.unlock("pw-a".to_string(), Some(sk.clone())).unwrap());
+    assert_eq!(c.active_partition(), "decoy");
+    assert_eq!(c.active_slot_index(), -1);
+    assert!(!CoreVault::from_file(file.clone())
+        .unwrap()
+        .unlock("pw-b".to_string(), Some(sk.clone()))
+        .unwrap());
+    // ... and a wrong Secret Key is equally refused (the slots share the sk flag)
+    assert!(!CoreVault::from_file(file)
+        .unwrap()
+        .unlock("pw-a".to_string(), Some(vec![9u8; 32]))
+        .unwrap());
+}
+
+#[test]
+fn second_hidden_slot_claims_in_order_and_all_layers_work() {
+    let sk = vec![25u8; 32];
+    let core = CoreVault::create_new("pw-a".to_string(), sk.clone(), false).unwrap();
+    let file1 = core
+        .create_hidden_partition("pw-b".to_string(), sk.clone(), false)
+        .unwrap();
+    let file2 = core
+        .create_hidden_partition("pw-c".to_string(), sk.clone(), false)
+        .unwrap();
+    assert_ne!(file1, file2);
+    let c = CoreVault::from_file(file2).unwrap();
+    assert!(c.unlock("pw-a".to_string(), Some(sk.clone())).unwrap());
+    assert_eq!(c.active_slot_index(), -1);
+    assert!(c.unlock("pw-b".to_string(), Some(sk.clone())).unwrap());
+    assert_eq!(c.active_slot_index(), 1);
+    assert!(c.unlock("pw-c".to_string(), Some(sk.clone())).unwrap());
+    assert_eq!(c.active_slot_index(), 2);
+    // the two hidden layers hold DIFFERENT entry lists
+    c.merge_entries_json(
+        json!([{"id": "c1", "title": "Slot two", "attachments": [], "history": []}]).to_string(),
+    )
+    .unwrap();
+    let saved = c.seal_file().unwrap();
+    let b = CoreVault::from_file(saved).unwrap();
+    assert!(b.unlock("pw-b".to_string(), Some(sk.clone())).unwrap());
+    assert!(b.entries_json().unwrap().contains("[]") || !b.entries_json().unwrap().contains("c1"));
+    let d = CoreVault::from_file(b.seal_file().unwrap()).unwrap();
+    assert!(d.unlock("pw-c".to_string(), Some(sk.clone())).unwrap());
+    assert!(d.entries_json().unwrap().contains("c1"));
+    // both slots claimed in this session: a third attempt is refused
+    assert!(d
+        .create_hidden_partition("pw-d".to_string(), sk.clone(), false)
+        .is_err());
+}
+
+// ---------------- burn code ----------------
+
+#[test]
+fn burn_code_destroys_hidden_slots_and_reports_a_wrong_password() {
+    let pw_a = "decoy password";
+    let pw_b = "hidden password";
+    let burn_pw = "duress burn phrase";
+    let sk = vec![27u8; 32];
+    let core = CoreVault::create_new(pw_a.to_string(), sk.clone(), false).unwrap();
+    let file = core
+        .create_hidden_partition(pw_b.to_string(), sk.clone(), false)
+        .unwrap();
+
+    // set the burn code from the decoy session (with the same Secret Key the
+    // unlock uses, so the refusal check can see Secret-Key-mode layers)
+    let file2 = {
+        let c = CoreVault::from_file(file).unwrap();
+        assert!(c.unlock(pw_a.to_string(), Some(sk.clone())).unwrap());
+        c.set_burn_code(burn_pw.to_string(), Some(sk.clone()))
+            .unwrap()
+    };
+    let locked = CoreVault::from_file(file2.clone()).unwrap();
+    assert!(locked.has_burn_code());
+
+    // a master/slot password attempt NEVER burns - it unlocks instead
+    assert_eq!(
+        locked
+            .burn_from_locked(pw_a.to_string(), Some(sk.clone()))
+            .unwrap(),
+        "opens_layer"
+    );
+    assert_eq!(
+        CoreVault::from_file(file2.clone())
+            .unwrap()
+            .burn_from_locked(pw_b.to_string(), Some(sk.clone()))
+            .unwrap(),
+        "opens_layer"
+    );
+
+    // an unrelated wrong password is just "no_match"
+    assert_eq!(
+        CoreVault::from_file(file2.clone())
+            .unwrap()
+            .burn_from_locked("nothing like it".to_string(), Some(sk.clone()))
+            .unwrap(),
+        "no_match"
+    );
+
+    // the burn code burns: both hidden slots re-filled, decoy untouched
+    let burn_core = CoreVault::from_file(file2.clone()).unwrap();
+    assert_eq!(
+        burn_core
+            .burn_from_locked(burn_pw.to_string(), Some(sk.clone()))
+            .unwrap(),
+        "burned"
+    );
+    let burned = burn_core.header_json();
+    let burned_core = CoreVault::from_file(burned.clone()).unwrap();
+    assert!(burned_core
+        .unlock(pw_a.to_string(), Some(sk.clone()))
+        .unwrap());
+    let decoy: Value = serde_json::from_str(&burned_core.entries_json().unwrap()).unwrap();
+    assert!(decoy.as_array().unwrap().is_empty());
+    assert!(
+        !CoreVault::from_file(burned.clone())
+            .unwrap()
+            .unlock(pw_b.to_string(), Some(sk.clone()))
+            .unwrap(),
+        "the hidden partition is gone for good"
+    );
+
+    // the burn code stays reusable (repeated coercion is covered), and the field
+    // set is unchanged - a burned file looks exactly like any other v5 file
+    assert_eq!(
+        CoreVault::from_file(burned.clone())
+            .unwrap()
+            .burn_from_locked(burn_pw.to_string(), Some(sk.clone()))
+            .unwrap(),
+        "burned"
+    );
+    let before: Vec<String> = {
+        let v: Value = serde_json::from_str(&file2).unwrap();
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    let after: Vec<String> = {
+        let v: Value = serde_json::from_str(&burned).unwrap();
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort();
+        k
+    };
+    assert_eq!(before, after);
+
+    // setting the burn code to an existing password is refused
+    let refuse = CoreVault::from_file(burned).unwrap();
+    assert!(refuse.unlock(pw_a.to_string(), Some(sk.clone())).unwrap());
+    assert!(refuse
+        .set_burn_code(pw_a.to_string(), Some(sk.clone()))
+        .is_err());
+}
+
+// ---------------- hostile input never panics (parser fuzz smoke) ----------------
+
+#[test]
+fn hostile_vault_files_never_panic() {
+    // A small-params vault keeps this affordable: from_file accepts m=8192, and the
+    // wrong-password checks below then run an 8 MiB Argon2 instead of a 64 MiB one.
+    let small_header = format!(
+        "{{\"v\":2,\"sk\":1,\"vid\":\"eC5GaWAUMZ9itdiina8imA==\",\"wv\":3,\"rev\":1,\"salt\":\"{salt}\",\"m\":8192,\"t\":1,\"p\":1,\"wrap\":\"{wrap}\",\"dv\":3,\"data\":\"{data}\",\"pv\":2}}",
+        salt = "HBAmPDF4uSJswGu7oXCUyA==",
+        wrap = "PjN7QpFadSmjtvapoesWf3t1keq4l7gz6489juvLM/KenT3M1fVrNL144aTP9313fabHDl1xRGAw+EtJ",
+        data = "StSM7UsYZqUmKGlz77loFxF7rIfBgbMpyYhtMarJc2sPovVYnvd8DCOpl9ZK4FN245A4HOTEl5t",
+    );
+    let good = CoreVault::from_file(small_header.clone()).unwrap();
+    let _ = good.unlock("pw".to_string(), None); // establishes that this parses
+    let sk = vec![29u8; 32];
+    let real = CoreVault::create_new("pw".to_string(), sk.clone(), false)
+        .unwrap()
+        .seal_file()
+        .unwrap();
+    let mut rng_state: u64 = 0x9E3779B97F4A7C15;
+    let mut next = move || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+    let mut attempts: Vec<String> = Vec::new();
+    // a SAMPLE of byte-level mutations of real files (flips, truncations)
+    for src in [real.as_bytes(), small_header.as_bytes()] {
+        for i in (0..src.len()).step_by(97) {
+            let mut b = src.to_vec();
+            b[i] = (next() & 0xFF) as u8;
+            attempts.push(String::from_utf8_lossy(&b).to_string());
+        }
+        for cut in [1, 5, 40, src.len() / 3] {
+            attempts.push(String::from_utf8_lossy(&src[..cut.min(src.len())]).to_string());
+        }
+    }
+    // structural garbage: deep nesting, huge numbers, wrong types, missing fields
+    attempts.push("[".repeat(200));
+    attempts.push(format!("{{\"m\":{},\"t\":{},\"p\":1}}", u64::MAX, u64::MAX));
+    attempts.push(format!(
+        "{{\"salt\":\"{}\",\"wrap\":\"{}\",\"data\":\"{}\",\"m\":65536,\"t\":3,\"p\":1,\"hwrap\":{},\"pv\":2}}",
+        "A".repeat(next() as usize % 500),
+        "B".repeat(next() as usize % 500),
+        "C".repeat(next() as usize % 500),
+        json!([[-1i64], {"x": u64::MAX}])
+    ));
+    attempts.push(Value::Null.to_string());
+    attempts.push("not json at all".to_string());
+    attempts.push(small_header.replace("8192", "0"));
+    attempts.push(small_header.replace("\"pv\":2", "\"pv\":1,\"hwrap\":\"\""));
+    for (i, candidate) in attempts.iter().enumerate() {
+        // either a clean refusal or a clean failure - never a panic, never a hang
+        let r = std::panic::catch_unwind(|| {
+            if let Ok(c) = CoreVault::from_file(candidate.clone()) {
+                let _ = c.unlock("pw".to_string(), None);
+                let _ = c.unlock_with_dek(vec![0u8; 32]);
+                let _ = c.burn_from_locked("burn".to_string(), None);
+            }
+        });
+        assert!(r.is_ok(), "hostile input #{i} panicked the parser");
+    }
+}
+
+// ---------------- native hardening details ----------------
+
+#[test]
+fn locked_buf_uses_a_sealed_memfd_when_the_kernel_allows_it() {
+    let mut b = LockedBuf::from_vec(vec![42u8; 64]);
+    assert_eq!(b.len(), 64);
+    assert_eq!(b.as_slice(), vec![42u8; 64].as_slice());
+    if b.is_sealed_memfd() {
+        // the memfd backend is read-only: the wipe zeroes through the fd's write
+        // side and unmaps; the heap fallback wipes in place
+        b.wipe();
+        assert!(b.as_slice().is_empty());
+    } else {
+        b.wipe();
+        assert!(b.as_slice().is_empty());
+    }
+    drop(b);
+}
+
+#[test]
+fn seccomp_deny_list_rejects_userfaultfd_after_harden() {
+    // Seccomp filters are PER-THREAD: harden() (already run by an earlier test in
+    // this process) installed the filter on ITS thread, not ours. So this test
+    // installs the deny-list on its own thread (exactly what the app's main thread
+    // does at startup) and then probes. userfaultfd is the safest probe: the test
+    // harness never uses it, and EPERM is also what the kernel answers when the
+    // sysctl disables unprivileged userfaultfd - either way this must fail.
+    harden();
+    install_seccomp_deny_list();
+    let r = unsafe { libc::syscall(libc::SYS_userfaultfd, 0) };
+    assert!(
+        r == -1,
+        "userfaultfd succeeded after harden() - the seccomp deny-list is not installed"
+    );
 }

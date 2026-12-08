@@ -144,6 +144,11 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit --file Cargo.lock
 
+      - name: cargo deny (licenses, advisories, sources)
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check
+
   build:
     name: Signed release APK
     needs: [test, instrumented, rust-core]

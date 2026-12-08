@@ -14,11 +14,18 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.takeOrElse
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -88,7 +95,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -207,7 +218,15 @@ fun SecretField(
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
         visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = imeAction),
+        // autoCorrect=false also sets IME_FLAG_NO_PERSONALIZED_LEARNING (no learning,
+        // no suggestions, no sync) and capitalization.None keeps a hostile IME from
+        // profiling the passphrase shape
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            autoCorrect = false,
+            capitalization = KeyboardCapitalization.None,
+            imeAction = imeAction,
+        ),
         keyboardActions = KeyboardActions(onDone = { onDone() }),
         trailingIcon = {
             TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show") }
@@ -249,6 +268,86 @@ fun FieldRow(label: String, value: String, trailing: @Composable RowScope.() -> 
                 Text(value, style = MaterialTheme.typography.bodyLarge)
             }
             trailing()
+        }
+    }
+}
+
+/**
+ * Draws a secret as text on a Canvas instead of a `Text` composable: canvas text is
+ * NOT in the accessibility tree (no screen reader - not even a "trusted" one - can
+ * read it), cannot be selected, copied, autofilled or shared, and never enters any
+ * clipboard or IME buffer. The only way to capture it is a camera pointed at the
+ * screen, which FLAG_SECURE already blanks.
+ */
+@Composable
+fun SecretCanvasText(text: String, style: TextStyle = MaterialTheme.typography.bodyLarge) {
+    val measurer = rememberTextMeasurer()
+    val color = MaterialTheme.colorScheme.onSurface
+    val density = LocalDensity.current
+    val height = with(density) {
+        style.lineHeight.takeOrElse { style.fontSize * 1.4f }.toDp() + 4.dp
+    }
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(height)
+            .clearAndSetSemantics { },
+    ) {
+        if (text.isNotEmpty()) {
+            val layout = measurer.measure(
+                AnnotatedString(text),
+                style,
+                maxLines = 1,
+                softWrap = false,
+                constraints = Constraints(),
+            )
+            drawText(
+                textLayoutResult = layout,
+                color = color,
+                topLeft = Offset(0f, (size.height - layout.size.height) / 2f),
+            )
+        }
+    }
+}
+
+/** Like [FieldRow], but the value is drawn on a Canvas (see [SecretCanvasText]). */
+@Composable
+fun FieldRowSecret(label: String, value: String, trailing: @Composable RowScope.() -> Unit = {}) {
+    Card(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SecretCanvasText(value)
+            }
+            trailing()
+        }
+    }
+}
+
+/**
+ * The hostile-environment banner: USB debugging on, screen-reading accessibility
+ * services, a third-party keyboard. Refreshed on resume by the controller; shown on
+ * the lock screen and the vault home so it is seen BEFORE any secret is revealed.
+ */
+@Composable
+fun EnvBanner(c: VaultController) {
+    if (c.envWarnings.isEmpty()) return
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                "Heads up - your environment:",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            c.envWarnings.forEach { w ->
+                Text(w, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            }
         }
     }
 }
@@ -346,6 +445,7 @@ fun LockedScreen(c: VaultController) {
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            EnvBanner(c)
             Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.padding(8.dp))
             Text("IronVault", style = MaterialTheme.typography.headlineMedium)
             if (countdown > 0) {
@@ -493,6 +593,7 @@ fun HomeScreen(c: VaultController) {
         },
     ) { pad ->
         Column(Modifier.padding(pad)) {
+            EnvBanner(c)
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -781,7 +882,7 @@ fun DetailScreen(c: VaultController, id: String) {
                 }
                 if (e.hasPassword) {
                     val revealed = heldPassword ?: "\u2022".repeat(12)
-                    FieldRow(e.passwordLabel, revealed) {
+                    FieldRowSecret(e.passwordLabel, revealed) {
                         Text(
                             if (heldPassword != null) "Release to hide" else "Hold to show",
                             style = MaterialTheme.typography.labelLarge,
@@ -822,12 +923,10 @@ fun DetailScreen(c: VaultController, id: String) {
                 }
                 e.customFields.forEach { f ->
                     val held = heldFields[f.id]
-                    FieldRow(f.label, when {
-                        f.hidden && held != null -> held
-                        f.hidden -> "\u2022".repeat(10)
-                        else -> f.value.ifBlank { "(empty)" }
-                    }) {
-                        if (f.hidden) {
+                    if (f.hidden) {
+                        // hidden values are drawn on a Canvas: never in the
+                        // accessibility tree, never selectable, never copyable
+                        FieldRowSecret(f.label, held ?: "\u2022".repeat(10)) {
                             Text(
                                 if (held != null) "Release to hide" else "Hold to show",
                                 style = MaterialTheme.typography.labelLarge,
@@ -846,13 +945,19 @@ fun DetailScreen(c: VaultController, id: String) {
                                     )
                                 },
                             )
+                            TextButton(onClick = {
+                                holdScope.launch {
+                                    val v = c.revealField(e.id, "cf:" + f.id) ?: f.value
+                                    c.copy(f.label.ifBlank { "Field" }, v)
+                                }
+                            }) { Text("Copy") }
                         }
-                        TextButton(onClick = {
-                            holdScope.launch {
-                                val v = if (f.hidden) c.revealField(e.id, "cf:" + f.id) ?: f.value else f.value
-                                c.copy(f.label.ifBlank { "Field" }, v)
-                            }
-                        }) { Text("Copy") }
+                    } else {
+                        FieldRow(f.label, f.value.ifBlank { "(empty)" }) {
+                            TextButton(onClick = {
+                                c.copy(f.label.ifBlank { "Field" }, f.value)
+                            }) { Text("Copy") }
+                        }
                     }
                 }
                 if (e.notes.isNotBlank()) FieldRow("Notes", e.notes)
@@ -1604,6 +1709,13 @@ fun SettingsScreen(c: VaultController) {
     var herr by remember { mutableStateOf<String?>(null) }
     var showHiddenRemove by remember { mutableStateOf(false) }
 
+    // burn code: set dialog / remove confirmation
+    var showBurnSet by remember { mutableStateOf(false) }
+    var b1 by remember { mutableStateOf("") }
+    var b2 by remember { mutableStateOf("") }
+    var berr by remember { mutableStateOf<String?>(null) }
+    var showBurnRemove by remember { mutableStateOf(false) }
+
     var showStrength by remember { mutableStateOf(false) }
     var wantMax by remember { mutableStateOf(false) }
     var spw by remember { mutableStateOf("") }
@@ -1643,6 +1755,7 @@ fun SettingsScreen(c: VaultController) {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            EnvBanner(c)
             Card(Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -1939,7 +2052,7 @@ fun SettingsScreen(c: VaultController) {
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Hidden partition", style = MaterialTheme.typography.titleMedium)
+                    Text("Hidden partitions", style = MaterialTheme.typography.titleMedium)
                     if (!CoreGateway.available) {
                         Text(
                             "The hidden partition needs the native Rust core, which is not " +
@@ -1948,44 +2061,118 @@ fun SettingsScreen(c: VaultController) {
                         )
                     } else {
                         Text(
-                            "Adds a second, independent encryption layer to this vault file. The " +
-                                "STANDARD password keeps opening your normal vault; a second, separate " +
-                                "password opens an empty hidden vault for high-security accounts. Someone " +
-                                "forced to unlock the vault shows only the normal accounts - wrong " +
-                                "passwords look identical for both layers, and biometric/YubiKey unlock " +
-                                "opens whichever partition their key was set up on.",
+                            "Adds independent encryption layers to this vault file. The STANDARD " +
+                                "password keeps opening your normal vault; separate passwords open " +
+                                "empty hidden vaults for high-security accounts. Every vault file " +
+                                "carries two hidden slots ALL THE TIME - unused ones are filled with " +
+                                "indistinguishable random material - so the file itself never reveals " +
+                                "whether a hidden partition exists, or how many. Wrong passwords look " +
+                                "identical for every layer.",
                             style = MaterialTheme.typography.bodySmall
                         )
-                        if (c.hasHiddenPartition) {
+                        if (c.activePartition == "hidden") {
                             Text(
-                                if (c.activePartition == "hidden") "You are currently INSIDE the hidden partition."
-                                else "This vault file contains a hidden partition.",
+                                "You are currently INSIDE hidden partition #" + c.activeSlotIndex + ".",
                                 style = MaterialTheme.typography.labelMedium
                             )
+                            OutlinedButton(
+                                onClick = { showHiddenRemove = true },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Remove THIS hidden partition (its entries are lost)") }
+                            Text(
+                                "Removing refills only this slot with random filler - it becomes " +
+                                    "indistinguishable from a never-used slot. The decoy partition " +
+                                    "and the other slot are untouched.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        } else {
+                            Button(
+                                onClick = { h1 = ""; h2 = ""; herr = null; showHiddenCreate = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Create hidden partition") }
+                            Text(
+                                "Warning: the file cannot say which slots are already in use (that " +
+                                    "is the point). If a hidden partition you created earlier is still " +
+                                    "in use, creating a new one replaces slot 1 and DESTROYS it. Only " +
+                                    "create one if you do not have a hidden session to switch to.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ---------- burn code ----------
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Burn code (duress passphrase)", style = MaterialTheme.typography.titleMedium)
+                    if (!CoreGateway.available) {
+                        Text(
+                            "The burn code needs the native Rust core, which is not available in this build.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            "A third, independent passphrase for coercion situations. Typing it at the " +
+                                "lock screen does NOT open anything: it silently destroys every hidden " +
+                                "partition (fresh random filler, unrecoverable), keeps the decoy vault " +
+                                "untouched, and the app shows an ordinary wrong-password message - a " +
+                                "coerced unlock reveals nothing, not even that a burn happened. The " +
+                                "burn code must differ from every existing password and works without " +
+                                "your Secret Key.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (c.hasBurnCode) {
+                            Text("A burn code is set.", style = MaterialTheme.typography.labelMedium)
+                            OutlinedButton(
+                                onClick = { showBurnRemove = true },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Remove the burn code") }
                         } else {
                             Text("Not set up.", style = MaterialTheme.typography.labelMedium)
                         }
                         if (c.activePartition == "decoy") {
-                            if (c.hasHiddenPartition) {
-                                OutlinedButton(
-                                    onClick = { showHiddenRemove = true },
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = MaterialTheme.colorScheme.error
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Remove the hidden partition") }
-                            } else {
-                                Button(
-                                    onClick = { h1 = ""; h2 = ""; herr = null; showHiddenCreate = true },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { Text("Create hidden partition") }
-                            }
-                        } else {
+                            Button(
+                                onClick = { b1 = ""; b2 = ""; berr = null; showBurnSet = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text(if (c.hasBurnCode) "Replace the burn code" else "Set a burn code") }
+                        }
+                    }
+                }
+            }
+
+            // ---------- panic + paranoid environment ----------
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Panic gestures", style = MaterialTheme.typography.titleMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Shake to panic-lock", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "Switch back to the standard password to manage the hidden partition.",
+                                "Two hard shakes: clipboard wiped, vault locked, app closed. Nothing is deleted.",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
+                        Switch(checked = c.panicShakeOn, onCheckedChange = { c.updatePanicShake(it) })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Paranoid environment mode", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Refuses to reveal secrets while a screen-reading accessibility service " +
+                                    "is enabled (TalkBack users: leave this off). Warnings about USB " +
+                                    "debugging, screen readers and third-party keyboards are always shown.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(checked = c.paranoidOn, onCheckedChange = { c.updateParanoidEnv(it) })
                     }
                 }
             }
@@ -2192,11 +2379,18 @@ fun SettingsScreen(c: VaultController) {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Choose the SECOND password that opens the hidden vault. It must be " +
-                            "different from your standard password, and the usual strength rules " +
-                            "apply - a forced unlock reveals only this file's decoy accounts, so " +
-                            "the hidden password is the only thing protecting that partition.",
+                        "Choose the password that opens the hidden vault. It must be different " +
+                            "from your standard password, and the usual strength rules apply - a " +
+                            "forced unlock reveals only this file's decoy accounts, so the hidden " +
+                            "password is the only thing protecting that partition.",
                         style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "If a hidden partition created earlier is still in use, this claim " +
+                            "replaces slot 1 and destroys it. Open the hidden session instead " +
+                            "if you need to manage an existing one.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
                     )
                     SecretField(h1, { h1 = it }, "Hidden password")
                     val st = if (h1.isBlank()) null else PasswordStrength.evaluate(h1)
@@ -2235,13 +2429,13 @@ fun SettingsScreen(c: VaultController) {
     if (showHiddenRemove) {
         AlertDialog(
             onDismissRequest = { showHiddenRemove = false },
-            title = { Text("Remove the hidden partition?") },
+            title = { Text("Remove this hidden partition?") },
             text = {
                 Text(
-                    "The hidden partition and every entry inside it will be permanently " +
-                        "deleted from this vault file. Your standard (decoy) vault and its " +
-                        "password are not touched. Export a backup of the hidden partition " +
-                        "first if you still need it.",
+                    "Every entry inside THIS hidden partition will be permanently deleted " +
+                        "and its slot refilled with random filler - afterwards it is " +
+                        "indistinguishable from a never-used slot. Your standard (decoy) " +
+                        "vault, the other hidden slot and the decoy password are not touched.",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -2252,6 +2446,65 @@ fun SettingsScreen(c: VaultController) {
                 }) { Text("Remove") }
             },
             dismissButton = { TextButton(onClick = { showHiddenRemove = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showBurnSet) {
+        AlertDialog(
+            onDismissRequest = { if (!c.busy) showBurnSet = false },
+            title = { Text("Set the burn code") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "The burn code must NOT be your master password or a hidden password " +
+                            "and is checked without your Secret Key. Remember it well: it " +
+                            "destroys every hidden partition immediately and permanently, and " +
+                            "the app shows an ordinary wrong-password message.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    SecretField(b1, { b1 = it }, "Burn code")
+                    SecretField(b2, { b2 = it }, "Confirm burn code", ImeAction.Done)
+                    berr?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !c.busy && b1.isNotEmpty() && b2.isNotEmpty(),
+                    onClick = {
+                        val err = c.setBurnCode(b1, b2)
+                        if (err == null) {
+                            showBurnSet = false
+                            b1 = ""; b2 = ""; berr = null
+                        } else {
+                            berr = err
+                        }
+                    }
+                ) { Text(if (c.busy) "Working..." else "Set") }
+            },
+            dismissButton = {
+                TextButton(enabled = !c.busy, onClick = { showBurnSet = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showBurnRemove) {
+        AlertDialog(
+            onDismissRequest = { showBurnRemove = false },
+            title = { Text("Remove the burn code?") },
+            text = {
+                Text(
+                    "Typing the old burn code at the lock screen will then be an ordinary " +
+                        "wrong password. Nothing else changes.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showBurnRemove = false
+                    c.removeBurnCode()?.let { c.toast(it) }
+                }) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { showBurnRemove = false }) { Text("Cancel") } }
         )
     }
 

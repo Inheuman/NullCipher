@@ -1,4 +1,4 @@
-# SECURITY-NOTES — version 1.6
+# SECURITY-NOTES — version 1.9
 
 This document maps every finding from the security review to what was implemented, and states
 the remaining limits honestly. File references are relative to `app/src/main/java/com/ironvault/app/`.
@@ -494,3 +494,155 @@ The new CI `instrumented` job boots an API 34 emulator and runs connectedDebugAn
 the full UI flow (create → unlock → edit → trash → restore), AndroidKeystore round trips
 (DeviceSecret, BioKeys key creation) and manifest wiring checks (autofill service binding,
 passkey provider permission + meta-data, widget provider, and the no-INTERNET guarantee).
+
+
+## Version 1.9 addendum (the "psychopath tier" hardening round)
+
+Everything below is on top of 1.8. New Rust work lives in `native/ironvault-core/src/`
+(`hardening.rs`, `vault.rs`); new app code in `EnvWatch.kt`, `MainActivity.kt`,
+`VaultController.kt`, `App.kt` and `VaultStore.kt`.
+
+### 9.1 Sealed, immutable key memory (memfd + MADV_DONTDUMP)
+
+`LockedBuf` (hardening.rs) no longer trusts the heap: where the kernel supports it, the
+DEK's pages now live in an anonymous `memfd_create` file sealed with
+`F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE` and mapped `PROT_READ`. Even a
+process hijacked through a memory-corruption bug can no longer grow, shrink or RE-WRITE
+the key region - the kernel refuses; `mmap(PROT_WRITE)` fails and `write(2)` on the fd
+still works ONLY for the wipe path, which zeroes the contents through the file-descriptor
+side and unmaps. Falls back to the old zeroizing heap buffer where `memfd_create` or
+sealing is unavailable (older kernels, some sandboxes). Every mapping (and the heap
+fallback) is additionally marked `MADV_DONTDUMP`, so even a crash-dump path that ignores
+`RLIMIT_CORE` skips the secret pages. `mlock` semantics and the zeroize-on-drop/wipe
+contract are unchanged (tested: `locked_buf_uses_a_sealed_memfd_when_the_kernel_allows_it`).
+
+### 9.2 Seccomp deny-list for the exploit-class syscalls
+
+`harden()` (FFI `hardenProcess`, called on the main thread at startup, `CoreGateway`)
+now also installs a classic-BPF `SECCOMP_MODE_FILTER` under `PR_SET_NO_NEW_PRIVS`:
+`ptrace`, `process_vm_readv`, `process_vm_writev`, `perf_event_open`, `bpf` and
+`userfaultfd` return `EPERM` for the rest of the process life (tested:
+`seccomp_deny_list_rejects_userfaultfd_after_harden`). This is a DENY-list on purpose -
+an ART app process makes far too many syscalls to enumerate safely, and every denied
+call is useless to a legitimate app but is the standard toolkit of local-kernel exploits.
+Honest limits: filters (and NO_NEW_PRIVS) are PER-THREAD in Linux; threads created after
+the startup call inherit them, anything already running does not - the app calls
+`hardenProcess` before any worker thread exists. The filter is best-effort: a kernel or
+container policy that refuses it costs us the defence, never the app.
+
+### 9.3 The file no longer reveals whether a hidden partition exists (v5 slot layout)
+
+The 1.8 honest limit - "the header field NAMES are not secret, so someone who reads this
+open-source code can see a hidden partition EXISTS" - is gone. Vault format v5
+(`pv` = 2): every vault file carries TWO hidden slots (`h*` = slot 1, legacy names for
+compatibility; `h2*` = slot 2) ALL THE TIME. Unused slots are filler: a random key wrap
+plus a random blob, both sealed under a throwaway key destroyed immediately after use.
+No password ever opens a filler slot; a wrong password fails a filler exactly like it
+fails a real slot; the field names, field count and blob sizes are identical for every
+v5 vault. Old files upgrade silently on their next save (a single-layer v4 vault gains
+two fillers, a legacy `pv:1` vault keeps its real hidden layer in slot 1 and gains one
+filler in slot 2). Consequences, all deliberate:
+
+- The file cannot answer "is there a hidden partition? how many?" - not to a forensic
+  examiner, not even to THIS app. Only the slot passwords know.
+- `createHiddenPartition` (decoy session) claims slot 1, then slot 2; the create dialog
+  warns that a hidden partition created in an EARLIER session cannot be detected and
+  would be replaced (the indistinguishability cuts both ways).
+- `removeHiddenPartition` now works from the HIDDEN session (refills only its own slot
+  with fresh filler and locks the vault). From a decoy session on a v5 file it is
+  REFUSED - the decoy session cannot know what it would destroy. The legacy v4 removal
+  path (whole hidden layer dropped) is kept for `pv:1` files.
+- Unlock tries decoy, then slot 1, then slot 2 (one Argon2id run each) - wrong passwords
+  cost three KDF runs, right passwords stop at the layer that opens.
+- The committed cross fixture was regenerated (`IRONVAULT_UPDATE_VECTORS=1 cargo test
+  --test cross`); the Kotlin reader opens both v4 and v5 files.
+
+### 9.4 Third (and Nth) hidden partitions
+
+Slot 2 is real the same way slot 1 is: `createHiddenPartition` twice gives three
+independent decryption layers (decoy + two hidden), each with its own Argon2id salt,
+params, key wrap, padded blob and revision counter. Biometric/YubiKey wraps keep
+working against whichever layer their key was wrapped for (`unlockWithDek` tries every
+layer). Password change / strength change apply per active layer.
+
+### 9.5 Burn code (coercion-resistant destruction)
+
+A third, independent password (`bsalt`/`bwrap`, deliberately Secret-Key free so it
+works even if the Secret Key is lost). Typed at the LOCK screen, after a failed unlock:
+
+- if the password opens ANY layer, the burn is refused and the app unlocks normally
+  ("opens_layer") - a master-password typo can never burn;
+- if it matches the burn tag (checked with `subtle`'s constant-time equality - no
+  timing hints on secret-derived bytes), BOTH hidden slots are re-filled with fresh
+  filler and the app persists the header - "burned";
+- anything else is "no_match".
+
+The app reports a burned attempt exactly like a wrong password, INCLUDING the
+lockout/erase-after-N bookkeeping: a coerced unlock reveals nothing, not even that a
+burn happened. The burn code survives burns (reusable against repeated coercion) and
+is set/changed/removed from the decoy session in Settings, refused for every existing
+password the core can test (with the session's Secret Key, so Secret-Key-mode layers
+are covered; the UI additionally refuses the gate-verified master password via a
+SHA-256 hash - the master password itself is never stored). Honest limits: Secret-Key
+vaults unlock only WITH the Secret Key; if the key is not on the device, the opens-layer
+pre-check cannot see those layers, so the app skips the burn attempt entirely in that
+situation (better no burn than a burn on a hidden-password typo).
+
+### 9.6 Panic gesture + screen-capture lock-down
+
+- **Shake to panic** (Settings toggle, default on, MainActivity): two hard
+  acceleration spikes within 600 ms wipe the clipboard, lock the vault (keys zeroized
+  in the core) and close the app. Nothing is deleted - the vault reopens normally.
+- `window.setRecentsScreenshotEnabled(false)` (Android 12+) removes the task-switcher
+  screenshot machinery; `addOnScreenCaptureCallback` (Android 14+) locks the vault if
+  anything starts capturing the screen anyway. FLAG_SECURE (since 1.5) stays.
+
+### 9.7 Hostile-environment watch (EnvWatch)
+
+`EnvWatch.kt` probes what Android exposes WITHOUT permissions: USB debugging
+(`Settings.Global.ADB_ENABLED`), developer options, accessibility services with
+`CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT` (the standard exfiltration channel), and
+whether the active keyboard is a third-party app (a keyboard sees every keystroke).
+The decision logic is pure and unit-tested (`EnvWatchTest`); the warnings are shown in
+a banner on the lock screen, the vault home and Settings - before any secret is
+revealed. New **paranoid mode** (Settings): with it on, `revealField` refuses to hand
+out ANY secret while a screen-reading accessibility service is enabled (TalkBack users
+should leave it off). Password fields also set `autoCorrect = false` +
+`capitalization = None` (no IME learning/sync/suggestions).
+
+### 9.8 Revealed secrets are drawn on a Canvas
+
+The press-and-hold reveal (password, hidden custom fields) now renders through
+`SecretCanvasText`: the value is drawn on a Canvas instead of a `Text` composable, so
+it is not in the accessibility tree (no screen reader can read it - trusted or not),
+cannot be selected, copied, autofilled, shared or searched, and never enters an IME or
+clipboard buffer. Copying stays an explicit button that goes through the field-level
+read.
+
+### 9.9 Build + supply-chain posture (Rust core)
+
+- `[profile.release]`: `overflow-checks = true` (integer overflow in envelope code must
+  panic, not wrap), `codegen-units = 1`, `lto = "thin"`. Panic strategy stays `unwind`
+  ON PURPOSE: unwinding runs the zeroize `Drop`s; `panic = "abort"` would skip them.
+- `#![deny(unsafe_code)]` crate-wide; the audited syscall layer (`hardening.rs`) opts
+  back in explicitly - the unsafe surface is exactly one file.
+- `deny.toml` + a `cargo deny check` CI step next to cargo-audit (licenses, advisories,
+  yanked crates, unknown registries denied).
+- New hostile-input test (`hostile_vault_files_never_panic`): byte mutations,
+  truncations, deep nesting, huge numbers and garbage headers must produce clean
+  refusals, never panics - a fuzz-smoke gate for the parser.
+
+### Remaining honest limits of 1.9
+
+- A ROOTED device (or any attacker who can read process memory as root) still defeats
+  everything in 9.1-9.2: seccomp is per-process deny, not a sandbox, and memfd contents
+  are readable via root's `/proc/pid/mem`. These defences raise the bar for
+  non-root attackers and for post-mortem forensics.
+- The v5 file hides WHETHER a hidden partition exists from everyone - including the
+  app's own decoy session. That is the feature, but it makes slot management
+  deliberately conservative (create warns, decoy-session removal is refused).
+- The burn destroys hidden slots; the DECOY partition and the burn code itself survive.
+  If you are coerced into giving the decoy password AFTER a burn, the decoy vault is
+  what an attacker sees - the decoy's believability is still your responsibility.
+- `EnvWatch` reads only what unprivileged Android exposes; an attacker who disables
+  the probes (root) is out of scope by definition.

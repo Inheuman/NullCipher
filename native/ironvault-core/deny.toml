@@ -1,0 +1,22 @@
+# cargo-deny configuration (CI runs `cargo deny check` alongside cargo-audit).
+# The core deliberately keeps a tiny dependency tree; this pins the policy.
+
+[advisories]
+version = 2
+# Security advisories fail the check. Nothing here is ignored: if an advisory
+# hits one of the crates above, the fix is to bump the dependency, not to look
+# away.
+yanked = "deny"
+
+[licenses]
+version = 2
+# RustCrypto crates are MIT OR Apache-2.0; libc/subtle/base64 the same; getrandom MIT.
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0", "ISC"]
+
+[bans]
+multiple-versions = "allow"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
