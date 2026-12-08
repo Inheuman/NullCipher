@@ -163,7 +163,13 @@ class MainActivity : FragmentActivity() {
         decor.filterTouchesWhenObscured = true
         // hide other apps' overlay windows while we are on screen (Android 12+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            window.setHideOverlayWindows(true)
+            try {
+                window.setHideOverlayWindows(true)
+            } catch (e: Exception) {
+                // a vendor ROM or test environment can refuse the call; overlay hiding is
+                // defense-in-depth on top of filterTouchesWhenObscured and must never
+                // take the whole activity down
+            }
         }
         // only real accessibility tools (e.g. TalkBack) may read the screen (Android 14+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

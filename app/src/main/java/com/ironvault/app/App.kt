@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.takeOrElse
@@ -242,7 +244,13 @@ fun SecretField(
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
+        // contentDescription pins the field's identity in the semantics tree INDEPENDENTLY
+        // of the floating-label animation/merge state: screen readers announce the field
+        // consistently, and UI tests can address the REAL editable node (it also carries
+        // SetText) instead of a bare label Text that merely looks like the field.
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics { contentDescription = label },
         visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
         // autoCorrect=false also sets IME_FLAG_NO_PERSONALIZED_LEARNING (no learning,
         // no suggestions, no sync) and capitalization.None keeps a hostile IME from
@@ -278,7 +286,8 @@ fun PlainField(
         singleLine = singleLine,
         minLines = if (singleLine) 1 else 3,
         keyboardOptions = KeyboardOptions(keyboardType = if (private) KeyboardType.Password else keyboardType),
-        modifier = modifier,
+        // same semantics pinning as [SecretField] - see the note there
+        modifier = modifier.semantics { contentDescription = label },
     )
 }
 

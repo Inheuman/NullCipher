@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -14,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.onRoot
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Rule
 import org.junit.Test
@@ -46,7 +50,16 @@ class AppFlowTest {
                 File(ctx.filesDir, "secretkey.bin").delete()
                 File(ctx.filesDir, "yubi.bin").delete()
                 ctx.getSharedPreferences("ironvault_prefs", Context.MODE_PRIVATE)
-                    .edit().clear().commit()
+                    .edit()
+                    .clear()
+                    // The in-app secure keyboard replaces the lock screen's text field with a
+                    // self-drawn key grid (by design nothing is typeable there via an IME), so
+                    // this end-to-end flow opts OUT to exercise the standard field path. The
+                    // secure-keyboard UI itself is covered by unit tests of its layout/state.
+                    .putBoolean("secure_kb", false)
+                    // Deterministic runs: an emulator sensor glitch must not panic-close the app.
+                    .putBoolean("panic_shake", false)
+                    .commit()
                 base.evaluate()
             }
         }
@@ -64,6 +77,30 @@ class AppFlowTest {
         compose.waitUntil(timeoutMillis = timeoutMs) {
             compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
         }
+    }
+
+    /**
+     * Types into the REAL editable field identified by its stable contentDescription
+     * (see SecretField/PlainField in App.kt) plus the SetText semantics action.
+     *
+     * Matching by visible label text alone (onNodeWithText) is fragile: the Material
+     * floating label merges into the field node only in some states, and any plain
+     * Text carrying the same string (e.g. the secure-keyboard's label) matches too -
+     * and a non-field node has no RequestFocus action, so performTextInput fails with
+     * "Failed to perform text input. Failed to assert the following: (RequestFocus is
+     * defined)". A node with SetText is always a genuine editable field.
+     */
+    private fun typeInto(label: String, text: String) {
+        compose
+            .onNode(hasContentDescription(label) and hasSetTextAction())
+            .performTextInput(text)
+    }
+
+    /** Dumps the whole semantics tree (all windows) - used to diagnose failures on CI. */
+    private fun dumpSemantics(tag: String) {
+        println("======== SEMANTICS TREE ($tag) ========")
+        println(compose.onRoot().printToString())
+        println("======================================")
     }
 
     /**
@@ -113,10 +150,21 @@ class AppFlowTest {
 
     @Test
     fun fullVaultLifecycleThroughTheRealScreens() {
+        try {
+            fullVaultLifecycleBody()
+        } catch (t: Throwable) {
+            // CI runs this headless; without the tree, a semantics mismatch is
+            // undebuggable. Print it, then rethrow so the test still fails.
+            dumpSemantics("failure in fullVaultLifecycleThroughTheRealScreens")
+            throw t
+        }
+    }
+
+    private fun fullVaultLifecycleBody() {
         // ---- setup screen ----
         waitForText("Create your vault")
-        compose.onNodeWithText("Master password").performTextInput(masterPassword)
-        compose.onNodeWithText("Confirm master password").performTextInput(masterPassword)
+        typeInto("Master password", masterPassword)
+        typeInto("Confirm master password", masterPassword)
         scrollToText(marker = "Master password", text = "Create vault")
         compose.onNodeWithText("Create vault").performClick()
 
@@ -134,9 +182,9 @@ class AppFlowTest {
         waitForText("IronVault")
         compose.onNodeWithContentDescription("Add item").performClick()
         awaitDisplayed("New item")
-        compose.onNodeWithText("Title").performTextInput("Example Site")
-        compose.onNodeWithText("Username / email").performTextInput("user@example.com")
-        compose.onNodeWithText("Password").performTextInput("xK9#mQ2\$vL8@pR4!")
+        typeInto("Title", "Example Site")
+        typeInto("Username / email", "user@example.com")
+        typeInto("Password", "xK9#mQ2\$vL8@pR4!")
         scrollToText(marker = "Title", text = "Save")
         compose.onNodeWithText("Save").performClick()
 
@@ -154,7 +202,7 @@ class AppFlowTest {
         // ---- lock, then unlock through the real lock screen ----
         compose.onNodeWithContentDescription("Lock now").performClick()
         waitForText("Unlock")
-        compose.onNodeWithText("Master password").performTextInput(masterPassword)
+        typeInto("Master password", masterPassword)
         compose.onNodeWithText("Unlock").performClick()
         waitForText("IronVault")
         awaitDisplayed("Example Site")
