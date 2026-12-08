@@ -468,6 +468,7 @@ dependencies = [
  "base64",
  "getrandom 0.2.17",
  "hmac",
+ "libc",
  "serde_json",
  "sha1",
  "sha2",

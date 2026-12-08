@@ -14,8 +14,11 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -417,7 +420,26 @@ fun HomeScreen(c: VaultController) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("IronVault") },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("IronVault")
+                        if (c.activePartition == "hidden") {
+                            Text(
+                                "HIDDEN",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .padding(start = 8.dp)
+                                    .border(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.error,
+                                        MaterialTheme.shapes.small,
+                                    )
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                },
                 actions = {
                     IconButton(onClick = { c.route = Route.Duplicates }) {
                         Icon(Icons.AutoMirrored.Filled.List, "Find duplicates")
@@ -591,7 +613,7 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
                     modifier = Modifier.padding(end = 8.dp),
                 )
             }
-            if (e.totpSecret.isNotBlank()) {
+            if (e.hasTotp) {
                 if (c.totpLockOn && !c.totpUnlocked) {
                     // separate lock for codes: only show that they exist
                     Column(horizontalAlignment = Alignment.End) {
@@ -603,7 +625,7 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
                         Text("unlock in Settings", style = MaterialTheme.typography.labelSmall)
                     }
                 } else {
-                    val code = Totp.codeFor(e, now)
+                    val code = c.totpCodeFor(e, now)
                     val period = e.totpPeriod.coerceIn(1, 3600)
                     val remaining = period - ((now / 1000) % period).toInt()
                     Column(
@@ -628,20 +650,17 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
 
 @Composable
 fun DetailScreen(c: VaultController, id: String) {
-    var showPw by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmPurge by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
-    var revealedField by remember { mutableStateOf<String?>(null) }
+    // Press-and-hold reveal: the value exists in UI state ONLY while a finger is down
+    // (and is fetched from the core at the moment the touch starts). Release = gone.
+    var heldPassword by remember { mutableStateOf<String?>(null) }
+    var heldFields by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val holdScope = rememberCoroutineScope()
     val pickAttachment = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         c.suppressLock = false
         if (uri != null) c.addAttachment(id, uri)
-    }
-    LaunchedEffect(showPw) {
-        if (showPw) {
-            delay(15_000)
-            showPw = false
-        }
     }
     val now = rememberNow()
     val e = c.find(id)
@@ -713,7 +732,7 @@ fun DetailScreen(c: VaultController, id: String) {
                     }
                 }
             } else {
-                if (e.totpSecret.isNotBlank()) {
+                if (e.hasTotp) {
                     if (c.totpLockOn && !c.totpUnlocked) {
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -728,7 +747,7 @@ fun DetailScreen(c: VaultController, id: String) {
                             }
                         }
                     } else {
-                        val code = Totp.codeFor(e, now)
+                        val code = c.totpCodeFor(e, now)
                         val period = e.totpPeriod.coerceIn(1, 3600)
                         val remaining = period - ((now / 1000) % period).toInt()
                         Card(Modifier.fillMaxWidth()) {
@@ -760,10 +779,29 @@ fun DetailScreen(c: VaultController, id: String) {
                         TextButton(onClick = { c.copy("Username", e.username) }) { Text("Copy") }
                     }
                 }
-                if (e.password.isNotBlank()) {
-                    FieldRow(e.passwordLabel, if (showPw) e.password else "\u2022".repeat(12)) {
-                        TextButton(onClick = { showPw = !showPw }) { Text(if (showPw) "Hide" else "Show") }
-                        TextButton(onClick = { c.copy("Password", e.password) }) { Text("Copy") }
+                if (e.hasPassword) {
+                    val revealed = heldPassword ?: "\u2022".repeat(12)
+                    FieldRow(e.passwordLabel, revealed) {
+                        Text(
+                            if (heldPassword != null) "Release to hide" else "Hold to show",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.pointerInput(e.id) {
+                                detectTapGestures(
+                                    onPress = {
+                                        holdScope.launch { heldPassword = c.revealField(e.id, "password") }
+                                        tryAwaitRelease()
+                                        heldPassword = null
+                                    }
+                                )
+                            },
+                        )
+                        TextButton(onClick = {
+                            holdScope.launch {
+                                val pw = c.revealField(e.id, "password")
+                                if (pw != null) c.copy("Password", pw)
+                            }
+                        }) { Text("Copy") }
                     }
                 }
                 // every website field, primary first
@@ -783,14 +821,38 @@ fun DetailScreen(c: VaultController, id: String) {
                     }
                 }
                 e.customFields.forEach { f ->
-                    val shown = revealedField == f.id
-                    FieldRow(f.label, if (f.hidden && !shown) "\u2022".repeat(10) else f.value.ifBlank { "(empty)" }) {
+                    val held = heldFields[f.id]
+                    FieldRow(f.label, when {
+                        f.hidden && held != null -> held
+                        f.hidden -> "\u2022".repeat(10)
+                        else -> f.value.ifBlank { "(empty)" }
+                    }) {
                         if (f.hidden) {
-                            TextButton(onClick = { revealedField = if (shown) null else f.id }) {
-                                Text(if (shown) "Hide" else "Show")
-                            }
+                            Text(
+                                if (held != null) "Release to hide" else "Hold to show",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.pointerInput(f.id) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            holdScope.launch {
+                                                c.revealField(e.id, "cf:" + f.id)?.let { v ->
+                                                    heldFields = heldFields + (f.id to v)
+                                                }
+                                            }
+                                            tryAwaitRelease()
+                                            heldFields = heldFields - f.id
+                                        }
+                                    )
+                                },
+                            )
                         }
-                        TextButton(onClick = { c.copy(f.label.ifBlank { "Field" }, f.value) }) { Text("Copy") }
+                        TextButton(onClick = {
+                            holdScope.launch {
+                                val v = if (f.hidden) c.revealField(e.id, "cf:" + f.id) ?: f.value else f.value
+                                c.copy(f.label.ifBlank { "Field" }, v)
+                            }
+                        }) { Text("Copy") }
                     }
                 }
                 if (e.notes.isNotBlank()) FieldRow("Notes", e.notes)
@@ -809,6 +871,7 @@ fun DetailScreen(c: VaultController, id: String) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         TextButton(onClick = {
+                            // meta copy -> merge path drops the passkey (absence = removal)
                             c.saveEntry(e.copy(passkey = null))
                             c.toast("Passkey removed from this item")
                         }) { Text("Remove this passkey") }
@@ -862,7 +925,7 @@ fun DetailScreen(c: VaultController, id: String) {
                                     )
                                     val bits = mutableListOf<String>()
                                     if (h.title.isNotBlank() && h.title != e.title) bits.add(h.title)
-                                    if (h.password.isNotBlank()) bits.add("had a password")
+                                    if (h.password.isNotBlank() || h.pwSet) bits.add("had a password")
                                     if (h.notes.isNotBlank()) bits.add("had notes")
                                     Text(
                                         bits.joinToString(" · ").ifBlank { "earlier version" },
@@ -935,7 +998,7 @@ fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
 fun EditScreen(c: VaultController, id: String?) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val existing = remember(id) { id?.let { c.find(it) } }
+    val existing = remember(id) { id?.let { c.materialize(it) } }
     var kind by remember(id) { mutableStateOf(existing?.kind ?: Entry.KIND_LOGIN) }
     var title by remember { mutableStateOf(existing?.title ?: "") }
     var username by remember { mutableStateOf(existing?.username ?: "") }
@@ -1534,6 +1597,13 @@ fun SettingsScreen(c: VaultController) {
     var p2 by remember { mutableStateOf("") }
     var perr by remember { mutableStateOf<String?>(null) }
 
+    // hidden partition: create dialog / remove confirmation
+    var showHiddenCreate by remember { mutableStateOf(false) }
+    var h1 by remember { mutableStateOf("") }
+    var h2 by remember { mutableStateOf("") }
+    var herr by remember { mutableStateOf<String?>(null) }
+    var showHiddenRemove by remember { mutableStateOf(false) }
+
     var showStrength by remember { mutableStateOf(false) }
     var wantMax by remember { mutableStateOf(false) }
     var spw by remember { mutableStateOf("") }
@@ -1869,6 +1939,59 @@ fun SettingsScreen(c: VaultController) {
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Hidden partition", style = MaterialTheme.typography.titleMedium)
+                    if (!CoreGateway.available) {
+                        Text(
+                            "The hidden partition needs the native Rust core, which is not " +
+                                "available in this build.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            "Adds a second, independent encryption layer to this vault file. The " +
+                                "STANDARD password keeps opening your normal vault; a second, separate " +
+                                "password opens an empty hidden vault for high-security accounts. Someone " +
+                                "forced to unlock the vault shows only the normal accounts - wrong " +
+                                "passwords look identical for both layers, and biometric/YubiKey unlock " +
+                                "opens whichever partition their key was set up on.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (c.hasHiddenPartition) {
+                            Text(
+                                if (c.activePartition == "hidden") "You are currently INSIDE the hidden partition."
+                                else "This vault file contains a hidden partition.",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        } else {
+                            Text("Not set up.", style = MaterialTheme.typography.labelMedium)
+                        }
+                        if (c.activePartition == "decoy") {
+                            if (c.hasHiddenPartition) {
+                                OutlinedButton(
+                                    onClick = { showHiddenRemove = true },
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.error
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("Remove the hidden partition") }
+                            } else {
+                                Button(
+                                    onClick = { h1 = ""; h2 = ""; herr = null; showHiddenCreate = true },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("Create hidden partition") }
+                            }
+                        } else {
+                            Text(
+                                "Switch back to the standard password to manage the hidden partition.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+            }
+
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Secret Key", style = MaterialTheme.typography.titleMedium)
                     if (c.skEnabled) {
                         Text(
@@ -2059,6 +2182,76 @@ fun SettingsScreen(c: VaultController) {
             dismissButton = {
                 TextButton(enabled = !c.busy, onClick = { c.clearChangePasswordApproval() }) { Text("Cancel") }
             }
+        )
+    }
+
+    if (showHiddenCreate) {
+        AlertDialog(
+            onDismissRequest = { if (!c.busy) showHiddenCreate = false },
+            title = { Text("Create the hidden partition") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Choose the SECOND password that opens the hidden vault. It must be " +
+                            "different from your standard password, and the usual strength rules " +
+                            "apply - a forced unlock reveals only this file's decoy accounts, so " +
+                            "the hidden password is the only thing protecting that partition.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    SecretField(h1, { h1 = it }, "Hidden password")
+                    val st = if (h1.isBlank()) null else PasswordStrength.evaluate(h1)
+                    st?.let {
+                        Text(
+                            "Strength: ${it.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (it.score >= PasswordStrength.REQUIRED_SCORE) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    SecretField(h2, { h2 = it }, "Confirm hidden password", ImeAction.Done)
+                    herr?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !c.busy && h1.isNotEmpty() && h2.isNotEmpty(),
+                    onClick = {
+                        val err = c.createHiddenPartition(h1, h2, c.maxArgon)
+                        if (err == null) {
+                            showHiddenCreate = false
+                            h1 = ""; h2 = ""; herr = null
+                        } else {
+                            herr = err
+                        }
+                    }
+                ) { Text(if (c.busy) "Working..." else "Create") }
+            },
+            dismissButton = {
+                TextButton(enabled = !c.busy, onClick = { showHiddenCreate = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showHiddenRemove) {
+        AlertDialog(
+            onDismissRequest = { showHiddenRemove = false },
+            title = { Text("Remove the hidden partition?") },
+            text = {
+                Text(
+                    "The hidden partition and every entry inside it will be permanently " +
+                        "deleted from this vault file. Your standard (decoy) vault and its " +
+                        "password are not touched. Export a backup of the hidden partition " +
+                        "first if you still need it.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showHiddenRemove = false
+                    c.removeHiddenPartition()?.let { c.toast(it) }
+                }) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { showHiddenRemove = false }) { Text("Cancel") } }
         )
     }
 

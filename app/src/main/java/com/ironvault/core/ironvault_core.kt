@@ -745,6 +745,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_func_autofill_is_app_link(
     ): Int
+    external fun uniffi_ironvault_core_checksum_func_harden_process(
+    ): Int
     external fun uniffi_ironvault_core_checksum_func_kit_is_kit_file(
     ): Int
     external fun uniffi_ironvault_core_checksum_func_kit_open(
@@ -761,6 +763,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_func_totp_parse_uri(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_active_partition(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_bio_aad_for_unwrap(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_bio_aad_for_wrap(
@@ -775,13 +779,23 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_clear_bio(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_clear_history(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_create_hidden_partition(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_dek_copy(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_entries_json(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_entries_meta_json(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_entry_full_json(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_export_bytes(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_has_bio(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_has_hidden_partition(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_header_json(
     ): Int
@@ -791,6 +805,14 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_lock(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_merge_entries_json(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_remove_hidden_partition(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_restore_history(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_reveal_field(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_revision(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_seal_file(
@@ -799,15 +821,21 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_set_entries_json(
     ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_totp_secrets_json(
+    ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_unlock(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_unlock_with_dek(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_method_corevault_upsert_entry_full(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_uses_secret_key(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_vault_id(
     ): Int
     external fun uniffi_ironvault_core_checksum_method_corevault_verify_password(
+    ): Int
+    external fun uniffi_ironvault_core_checksum_constructor_corevault_create_new(
     ): Int
     external fun uniffi_ironvault_core_checksum_constructor_corevault_from_file(
     ): Int
@@ -836,8 +864,12 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_ironvault_core_fn_free_corevault(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_ironvault_core_fn_constructor_corevault_create_new(`password`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,`maximum`: Byte,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_ironvault_core_fn_constructor_corevault_from_file(`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_ironvault_core_fn_method_corevault_active_partition(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_bio_aad_for_unwrap(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_bio_aad_for_wrap(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -852,13 +884,23 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_clear_bio(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_ironvault_core_fn_method_corevault_clear_history(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_ironvault_core_fn_method_corevault_create_hidden_partition(`ptr`: Long,`password`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,`maximum`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_dek_copy(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_entries_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_ironvault_core_fn_method_corevault_entries_meta_json(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_ironvault_core_fn_method_corevault_entry_full_json(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_export_bytes(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_has_bio(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_ironvault_core_fn_method_corevault_has_hidden_partition(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_ironvault_core_fn_method_corevault_header_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -868,6 +910,14 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_ironvault_core_fn_method_corevault_lock(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_ironvault_core_fn_method_corevault_merge_entries_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_ironvault_core_fn_method_corevault_remove_hidden_partition(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_ironvault_core_fn_method_corevault_restore_history(`ptr`: Long,`id`: RustBuffer.ByValue,`time`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_ironvault_core_fn_method_corevault_reveal_field(`ptr`: Long,`id`: RustBuffer.ByValue,`field`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_revision(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_ironvault_core_fn_method_corevault_seal_file(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -876,10 +926,14 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_set_entries_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_ironvault_core_fn_method_corevault_totp_secrets_json(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_method_corevault_unlock(`ptr`: Long,`password`: RustBuffer.ByValue,`secretKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_ironvault_core_fn_method_corevault_unlock_with_dek(`ptr`: Long,`dek`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_ironvault_core_fn_method_corevault_upsert_entry_full(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_ironvault_core_fn_method_corevault_uses_secret_key(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_ironvault_core_fn_method_corevault_vault_id(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -897,6 +951,8 @@ internal object UniffiLib {
     external fun uniffi_ironvault_core_fn_func_autofill_host_of(`url`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_ironvault_core_fn_func_autofill_is_app_link(`url`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_ironvault_core_fn_func_harden_process(uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_ironvault_core_fn_func_kit_is_kit_file(`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
@@ -1051,6 +1107,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_func_autofill_is_app_link() and 0xFFFF) != 14708) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_func_harden_process() and 0xFFFF) != 37522) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_func_kit_is_kit_file() and 0xFFFF) != 60974) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1075,6 +1134,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_func_totp_parse_uri() and 0xFFFF) != 60843) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_active_partition() and 0xFFFF) != 1974) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_bio_aad_for_unwrap() and 0xFFFF) != 30172) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1096,16 +1158,31 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_clear_bio() and 0xFFFF) != 3580) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_clear_history() and 0xFFFF) != 4395) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_create_hidden_partition() and 0xFFFF) != 4639) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_dek_copy() and 0xFFFF) != 17323) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_entries_json() and 0xFFFF) != 38719) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_entries_meta_json() and 0xFFFF) != 12774) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_entry_full_json() and 0xFFFF) != 63809) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_export_bytes() and 0xFFFF) != 8879) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_has_bio() and 0xFFFF) != 39255) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_has_hidden_partition() and 0xFFFF) != 42409) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_header_json() and 0xFFFF) != 55989) {
@@ -1120,6 +1197,18 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_lock() and 0xFFFF) != 61847) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_merge_entries_json() and 0xFFFF) != 2424) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_remove_hidden_partition() and 0xFFFF) != 33841) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_restore_history() and 0xFFFF) != 25359) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_reveal_field() and 0xFFFF) != 46487) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_revision() and 0xFFFF) != 33210) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1132,10 +1221,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_set_entries_json() and 0xFFFF) != 61106) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_totp_secrets_json() and 0xFFFF) != 26588) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_unlock() and 0xFFFF) != 38641) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_unlock_with_dek() and 0xFFFF) != 5156) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_method_corevault_upsert_entry_full() and 0xFFFF) != 30431) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_uses_secret_key() and 0xFFFF) != 32056) {
@@ -1145,6 +1240,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_method_corevault_verify_password() and 0xFFFF) != 62698) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_ironvault_core_checksum_constructor_corevault_create_new() and 0xFFFF) != 5664) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_ironvault_core_checksum_constructor_corevault_from_file() and 0xFFFF) != 51481) {
@@ -1555,6 +1653,12 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 public interface CoreVaultInterface {
     
     /**
+     * The decryption layer currently open: "decoy" or "hidden". A single-layer
+     * vault is always "decoy" (and also reports it while locked).
+     */
+    fun `activePartition`(): kotlin.String
+    
+    /**
      * The context for opening a biometric wrap, or null for older wraps made
      * without one.
      */
@@ -1595,6 +1699,18 @@ public interface CoreVaultInterface {
     fun `clearBio`(): kotlin.String
     
     /**
+     * Clears an entry's stored history. Returns false when the entry is gone.
+     * The caller must persist via `sealFile`.
+     */
+    fun `clearHistory`(`id`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Creates the hidden partition (see the module docs). Needs the vault unlocked
+     * on the decoy partition; returns the header text the app must persist.
+     */
+    fun `createHiddenPartition`(`password`: kotlin.String, `secretKey`: kotlin.ByteArray, `maximum`: kotlin.Boolean): kotlin.String
+    
+    /**
      * A copy of the vault key - only for the biometric flow, which wraps it with a
      * Keystore key and stores the wrap in the header. Errors when locked.
      */
@@ -1607,6 +1723,19 @@ public interface CoreVaultInterface {
     fun `entriesJson`(): kotlin.String
     
     /**
+     * The active partition's entry list with every secret value stripped to
+     * markers (`pwSet` / `totpSet` / masked custom fields). The app parses THIS
+     * into its UI objects - passwords, TOTP seeds, passkey private keys and hidden
+     * custom-field values never sit on the JVM heap in bulk.
+     */
+    fun `entriesMetaJson`(): kotlin.String
+    
+    /**
+     * ONE full entry (all secrets included) for the editor or an explicit export.
+     */
+    fun `entryFullJson`(`id`: kotlin.String): kotlin.String
+    
+    /**
      * The encrypted backup: the header minus the device-bound biometric part.
      */
     fun `exportBytes`(): kotlin.String
@@ -1615,6 +1744,11 @@ public interface CoreVaultInterface {
      * True when a biometric wrap is stored in the header.
      */
     fun `hasBio`(): kotlin.Boolean
+    
+    /**
+     * True when this vault file contains a hidden partition (`hwrap` present).
+     */
+    fun `hasHiddenPartition`(): kotlin.Boolean
     
     /**
      * The current header as JSON text (what the app would persist).
@@ -1637,6 +1771,34 @@ public interface CoreVaultInterface {
      * Forgets the vault key and the decrypted entries (zeroized, not just dropped).
      */
     fun `lock`()
+    
+    /**
+     * Bulk write with secret inheritance (the metadata-only save path). Entries
+     * missing from the incoming list are deleted, exactly like the old wholesale
+     * setEntriesJson - but stripped secrets are re-inherited from the stored copy
+     * instead of being wiped.
+     */
+    fun `mergeEntriesJson`(`json`: kotlin.String)
+    
+    /**
+     * Removes the hidden partition again. Needs the vault unlocked on the decoy
+     * partition; returns the header text the app must persist.
+     */
+    fun `removeHiddenPartition`(): kotlin.String
+    
+    /**
+     * Restores an entry from its stored history (core-side, so the old secret
+     * values never pass through the app). Returns false when the entry or the
+     * snapshot is gone. The caller must persist via `sealFile`.
+     */
+    fun `restoreHistory`(`id`: kotlin.String, `time`: kotlin.Long): kotlin.Boolean
+    
+    /**
+     * ONE secret field of ONE entry, decrypted at the moment the UI reveals it:
+     * "password", "totpSecret", "notes", "passkeyPkcs8", "cf:<customFieldId>" or
+     * "attachment:<attachmentId>". Null when the entry (or field) is absent.
+     */
+    fun `revealField`(`id`: kotlin.String, `field`: kotlin.String): kotlin.String?
     
     /**
      * How many times the encrypted data has been re-written.
@@ -1662,6 +1824,13 @@ public interface CoreVaultInterface {
     fun `setEntriesJson`(`json`: kotlin.String)
     
     /**
+     * `{ entryId: totpSecret }` for the active partition - the one narrow bulk
+     * read the authenticator rows and the home-screen widget need while the
+     * vault is open. Never includes passwords or other secrets.
+     */
+    fun `totpSecretsJson`(): kotlin.String
+    
+    /**
      * Unlocks the vault with the master password (and Secret Key when the vault
      * uses one). Returns false for a wrong password / Secret Key; errors mean the
      * file itself is unusable. On success the decrypted entries are held natively.
@@ -1673,6 +1842,12 @@ public interface CoreVaultInterface {
      * Keystore-wrapped `bio` blob). Same result semantics as `unlock`.
      */
     fun `unlockWithDek`(`dek`: kotlin.ByteArray): kotlin.Boolean
+    
+    /**
+     * Wholesale replacement of ONE entry (editor save, which fetched the full
+     * entry first and may therefore also clear secrets).
+     */
+    fun `upsertEntryFull`(`json`: kotlin.String)
     
     /**
      * True for vaults that need a Secret Key (all new vaults).
@@ -1802,6 +1977,23 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
             }
         }
     }
+
+    
+    /**
+     * The decryption layer currently open: "decoy" or "hidden". A single-layer
+     * vault is always "decoy" (and also reports it while locked).
+     */override fun `activePartition`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_active_partition(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
 
     
     /**
@@ -1935,6 +2127,46 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     /**
+     * Clears an entry's stored history. Returns false when the entry is gone.
+     * The caller must persist via `sealFile`.
+     */
+    @Throws(CoreException::class)override fun `clearHistory`(`id`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_clear_history(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Creates the hidden partition (see the module docs). Needs the vault unlocked
+     * on the decoy partition; returns the header text the app must persist.
+     */
+    @Throws(CoreException::class)override fun `createHiddenPartition`(`password`: kotlin.String, `secretKey`: kotlin.ByteArray, `maximum`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_create_hidden_partition(
+        it,
+        
+        FfiConverterString.lower(`password`),
+        FfiConverterByteArray.lower(`secretKey`),
+        FfiConverterBoolean.lower(`maximum`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * A copy of the vault key - only for the biometric flow, which wraps it with a
      * Keystore key and stores the wrap in the header. Errors when locked.
      */
@@ -1971,6 +2203,44 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     /**
+     * The active partition's entry list with every secret value stripped to
+     * markers (`pwSet` / `totpSet` / masked custom fields). The app parses THIS
+     * into its UI objects - passwords, TOTP seeds, passkey private keys and hidden
+     * custom-field values never sit on the JVM heap in bulk.
+     */
+    @Throws(CoreException::class)override fun `entriesMetaJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_entries_meta_json(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * ONE full entry (all secrets included) for the editor or an explicit export.
+     */
+    @Throws(CoreException::class)override fun `entryFullJson`(`id`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_entry_full_json(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * The encrypted backup: the header minus the device-bound biometric part.
      */
     @Throws(CoreException::class)override fun `exportBytes`(): kotlin.String {
@@ -1994,6 +2264,22 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_ironvault_core_fn_method_corevault_has_bio(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * True when this vault file contains a hidden partition (`hwrap` present).
+     */override fun `hasHiddenPartition`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_has_hidden_partition(
         it,
         _status)
 }
@@ -2071,6 +2357,86 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     /**
+     * Bulk write with secret inheritance (the metadata-only save path). Entries
+     * missing from the incoming list are deleted, exactly like the old wholesale
+     * setEntriesJson - but stripped secrets are re-inherited from the stored copy
+     * instead of being wiped.
+     */
+    @Throws(CoreException::class)override fun `mergeEntriesJson`(`json`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_merge_entries_json(
+        it,
+        
+        FfiConverterString.lower(`json`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Removes the hidden partition again. Needs the vault unlocked on the decoy
+     * partition; returns the header text the app must persist.
+     */
+    @Throws(CoreException::class)override fun `removeHiddenPartition`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_remove_hidden_partition(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Restores an entry from its stored history (core-side, so the old secret
+     * values never pass through the app). Returns false when the entry or the
+     * snapshot is gone. The caller must persist via `sealFile`.
+     */
+    @Throws(CoreException::class)override fun `restoreHistory`(`id`: kotlin.String, `time`: kotlin.Long): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_restore_history(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterLong.lower(`time`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * ONE secret field of ONE entry, decrypted at the moment the UI reveals it:
+     * "password", "totpSecret", "notes", "passkeyPkcs8", "cf:<customFieldId>" or
+     * "attachment:<attachmentId>". Null when the entry (or field) is absent.
+     */
+    @Throws(CoreException::class)override fun `revealField`(`id`: kotlin.String, `field`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_reveal_field(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`field`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * How many times the encrypted data has been re-written.
      */override fun `revision`(): kotlin.Long {
             return FfiConverterLong.lift(
@@ -2143,6 +2509,25 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     /**
+     * `{ entryId: totpSecret }` for the active partition - the one narrow bulk
+     * read the authenticator rows and the home-screen widget need while the
+     * vault is open. Never includes passwords or other secrets.
+     */
+    @Throws(CoreException::class)override fun `totpSecretsJson`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_totp_secrets_json(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Unlocks the vault with the master password (and Secret Key when the vault
      * uses one). Returns false for a wrong password / Secret Key; errors mean the
      * file itself is unusable. On success the decrypted entries are held natively.
@@ -2179,6 +2564,24 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
     }
     )
     }
+    
+
+    
+    /**
+     * Wholesale replacement of ONE entry (editor save, which fetched the full
+     * entry first and may therefore also clear secrets).
+     */
+    @Throws(CoreException::class)override fun `upsertEntryFull`(`json`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_method_corevault_upsert_entry_full(
+        it,
+        
+        FfiConverterString.lower(`json`),_status)
+}
+    }
+    
     
 
     
@@ -2240,6 +2643,28 @@ open class CoreVault: Disposable, AutoCloseable, CoreVaultInterface
 
     
     companion object {
+        
+    /**
+     * Creates a brand-new vault with EVERYTHING in native code: the Argon2id KEK
+     * derivation, the random vault key and its wrap never cross the FFI, so the
+     * master password and the key material exist only inside this process's Rust
+     * memory (the key is mlock'ed, see hardening.rs). Call `sealFile` right after
+     * and persist the returned header.
+     */
+    @Throws(CoreException::class) fun `createNew`(`password`: kotlin.String, `secretKey`: kotlin.ByteArray, `maximum`: kotlin.Boolean): CoreVault {
+            return FfiConverterTypeCoreVault.lift(
+    uniffiRustCallWithError(CoreException) { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_constructor_corevault_create_new(
+    
+        
+        FfiConverterString.lower(`password`),
+        FfiConverterByteArray.lower(`secretKey`),
+        FfiConverterBoolean.lower(`maximum`),_status)
+}
+    )
+    }
+    
+
         
     /**
      * Parses and validates a vault file's header. Refuses absurd KDF parameters
@@ -2605,6 +3030,21 @@ public object FfiConverterOptionalTypeParsedOtp: FfiConverterRustBuffer<ParsedOt
     
         
         FfiConverterString.lower(`url`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Exported so the app can apply the process-wide hardening as soon as the native
+         * library is loaded (before any key material exists). Returns true when this call
+         * applied it (false on later calls, which are no-ops).
+         */ fun `hardenProcess`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_ironvault_core_fn_func_harden_process(
+    
+        _status)
 }
     )
     }

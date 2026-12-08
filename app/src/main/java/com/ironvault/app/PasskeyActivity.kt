@@ -450,8 +450,12 @@ class PasskeyActivity : FragmentActivity() {
         )
         val hash = clientDataHash ?: WebAuthn.sha256(clientDataJsonText.toByteArray(Charsets.UTF_8))
         val authData = WebAuthn.authDataAssertion(options.rpId, true, pk.signCount + 1)
+        // Native mode: the metadata copy carries no private key - fetch it from the
+        // core for THIS signature, right now (the sign counter still travels through
+        // the metadata copy; the core re-inherits the key itself on save).
+        val pkcs8 = c.revealField(e.id, "passkeyPkcs8") ?: pk.privateKeyPkcs8
         val signature = WebAuthn.signEs256(
-            java.util.Base64.getDecoder().decode(pk.privateKeyPkcs8),
+            java.util.Base64.getDecoder().decode(pkcs8),
             authData + hash,
         )
         val userHandle = if (pk.userHandle.isNotBlank()) WebAuthn.b64uDecode(pk.userHandle) else byteArrayOf(0)

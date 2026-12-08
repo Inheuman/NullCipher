@@ -137,6 +137,21 @@ class VaultController(private val activity: FragmentActivity) {
     var totpUnlocked by mutableStateOf(false)
         private set
 
+    /**
+     * Authenticator keys of the active partition (native mode keeps ONLY these on the
+     * JVM - passwords and everything else stay in the Rust core until revealed).
+     */
+    var totpSecrets by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** "decoy" or "hidden" - the partition unlocked right now. */
+    var activePartition by mutableStateOf("decoy")
+        private set
+
+    /** True when the vault file carries a hidden partition (multi-layer vault). */
+    var hasHiddenPartition by mutableStateOf(false)
+        private set
+
     /** Set while a system file picker is open, so the vault doesn't lock itself. */
     var suppressLock = false
     var exportHook: (String) -> Unit = {}
@@ -317,7 +332,7 @@ class VaultController(private val activity: FragmentActivity) {
                 markPasswordUnlock()
                 attemptsCleared()
                 rememberVaultIdentity()
-                entries = store.entries.toList()
+                reloadFromStore()
                 afterVaultOpened()
                 route = Route.Kit(true)
             } catch (e: OutOfMemoryError) {
@@ -368,7 +383,7 @@ class VaultController(private val activity: FragmentActivity) {
                     }
                     markPasswordUnlock()
                     attemptsCleared()
-                    entries = store.entries.toList()
+                    reloadFromStore()
                     afterVaultOpened()
                     if (vaultSwapDetected()) warnAboutSwappedVault() else rememberVaultIdentity()
                     route = Route.Home
@@ -394,6 +409,9 @@ class VaultController(private val activity: FragmentActivity) {
         sessionSk?.fill(0)
         sessionSk = null
         entries = emptyList()
+        totpSecrets = emptyMap()
+        activePartition = "decoy"
+        hasHiddenPartition = store.hasHiddenPartition()
         errorMsg = null
         gate = null
         gateError = null
@@ -404,10 +422,18 @@ class VaultController(private val activity: FragmentActivity) {
         if (store.fileExists()) route = Route.Locked
     }
 
+    /** Refreshes the Compose-visible state from the store (metadata list + TOTP keys + partition). */
+    private fun reloadFromStore() {
+        reloadFromStore()
+        totpSecrets = store.totpSecrets()
+        activePartition = store.activePartition()
+        hasHiddenPartition = store.hasHiddenPartition()
+    }
+
     /** Shared bookkeeping after any successful unlock (purge old trash, refresh the widget). */
     private fun afterVaultOpened() {
         val purged = store.autoPurgeTrash()
-        entries = store.entries.toList()
+        reloadFromStore()
         if (purged > 0) toast("$purged old trashed item(s) were permanently deleted")
         yubiOn = hasYubiWrap()
         pushWidget()
@@ -475,7 +501,7 @@ class VaultController(private val activity: FragmentActivity) {
                 val d = c.doFinal(ct)
                 if (store.unlockWithDek(d)) {
                     sessionSk = DeviceSecret.load(skFile)
-                    entries = store.entries.toList()
+                    reloadFromStore()
                     errorMsg = null
                     rememberVaultIdentity()
                     afterVaultOpened()
@@ -524,9 +550,27 @@ class VaultController(private val activity: FragmentActivity) {
 
     fun find(id: String): Entry? = entries.firstOrNull { it.id == id }
 
+    /**
+     * ONE fully materialized entry (secrets included) for the editor. Native mode
+     * fetches it from the core at the moment it is needed; treat it as short-lived
+     * UI state, never a cache.
+     */
+    fun materialize(id: String): Entry? = store.entryFull(id) ?: find(id)
+
+    /**
+     * ONE revealed field value (`password`, `totpSecret`, `notes`, `passkeyPkcs8`,
+     * `cf:<fieldId>`, `attachment:<attId>`) - fetched from the core at the moment
+     * the UI shows or copies it. Kotlin mode reads the in-memory entry.
+     */
+    fun revealField(id: String, field: String): String? = store.revealField(id, field)
+
+    /** Fully materialized copies for explicit bulk operations (export, health, duplicates). */
+    fun fullEntries(): List<Entry> = store.entriesFull()
+
     fun saveEntry(e: Entry) {
         try {
-            val old = find(e.id)
+            // compare against the FULL stored entry - the metadata copy carries no password
+            val old = store.entryFull(e.id) ?: find(e.id)
             val stamped = if (!e.isNote && e.password.isNotBlank() &&
                 (old == null || e.password != old.password)
             ) {
@@ -536,7 +580,7 @@ class VaultController(private val activity: FragmentActivity) {
                 e
             }
             store.upsert(stamped)
-            entries = store.entries.toList()
+            reloadFromStore()
             pushWidget()
             route = Route.Detail(e.id)
         } catch (x: Exception) {
@@ -548,7 +592,7 @@ class VaultController(private val activity: FragmentActivity) {
     fun trashEntry(id: String) {
         try {
             if (store.trash(id)) {
-                entries = store.entries.toList()
+                reloadFromStore()
                 pushWidget()
                 route = Route.Home
                 toast("Moved to the trash")
@@ -561,7 +605,7 @@ class VaultController(private val activity: FragmentActivity) {
     fun restoreEntry(id: String) {
         try {
             if (store.restoreFromTrash(id)) {
-                entries = store.entries.toList()
+                reloadFromStore()
                 pushWidget()
                 toast("Restored")
             }
@@ -574,7 +618,7 @@ class VaultController(private val activity: FragmentActivity) {
     fun purgeEntries(ids: List<String>) {
         try {
             val n = store.purge(ids)
-            entries = store.entries.toList()
+            reloadFromStore()
             pushWidget()
             if (n > 0) toast("Deleted $n item(s) for good")
         } catch (x: Exception) {
@@ -593,7 +637,7 @@ class VaultController(private val activity: FragmentActivity) {
             val merged = Duplicates.merge(group, keepId) ?: return
             store.purge(ids)
             store.upsert(merged)
-            entries = store.entries.toList()
+            reloadFromStore()
             pushWidget()
             toast("Merged into \"${merged.title}\"")
         } catch (x: Exception) {
@@ -634,7 +678,7 @@ class VaultController(private val activity: FragmentActivity) {
         try {
             if (store.unlockWithDek(dek)) {
                 sessionSk = DeviceSecret.load(skFile)
-                entries = store.entries.toList()
+                reloadFromStore()
                 errorMsg = null
                 rememberVaultIdentity()
                 afterVaultOpened()
@@ -687,23 +731,40 @@ class VaultController(private val activity: FragmentActivity) {
 
     // ---------- widget push ----------
 
+    /**
+     * The live code for one entry. Native mode joins the seed in from [totpSecrets]
+     * (the metadata copy carries no secrets); Kotlin mode reads the entry directly.
+     */
+    fun totpCodeFor(e: Entry, now: Long): String? {
+        if (e.totpSecret.isNotBlank()) return Totp.codeFor(e, now)
+        val seed = totpSecrets[e.id] ?: return null
+        return Totp.codeFor(e.copy(totpSecret = seed), now)
+    }
+
     /** Mirrors the live TOTP codes into the home-screen widget (cleared when locked). */
     fun pushWidget() {
         try {
             val open = store.isUnlocked()
             val rows = if (open && (!totpLockOn || totpUnlocked)) {
                 val now = System.currentTimeMillis()
-                entries.filter { !it.isTrashed && it.totpSecret.isNotBlank() }.map { e ->
-                    val period = e.totpPeriod.coerceIn(1, 3600)
-                    val expiresIn = period - ((now / 1000) % period).toInt()
-                    TotpWidgetBus.Row(
-                        entryId = e.id,
-                        title = e.title,
-                        code = Totp.codeFor(e, now) ?: "",
-                        expiresAtRealtime = SystemClock.elapsedRealtime() + expiresIn * 1000L,
-                        periodSec = period,
-                    )
-                }.filter { it.code.isNotBlank() }
+                entries.filter { !it.isTrashed && (it.totpSecret.isNotBlank() || totpSecrets.containsKey(it.id)) }
+                    .map { e ->
+                        // native mode: the seed lives in the core - join it in for the code math
+                        val withSecret = if (e.totpSecret.isBlank()) {
+                            e.copy(totpSecret = totpSecrets[e.id] ?: "")
+                        } else {
+                            e
+                        }
+                        val period = withSecret.totpPeriod.coerceIn(1, 3600)
+                        val expiresIn = period - ((now / 1000) % period).toInt()
+                        TotpWidgetBus.Row(
+                            entryId = e.id,
+                            title = e.title,
+                            code = Totp.codeFor(withSecret, now) ?: "",
+                            expiresAtRealtime = SystemClock.elapsedRealtime() + expiresIn * 1000L,
+                            periodSec = period,
+                        )
+                    }.filter { it.code.isNotBlank() }
             } else {
                 emptyList()
             }
@@ -717,7 +778,7 @@ class VaultController(private val activity: FragmentActivity) {
     fun restoreHistory(entryId: String, time: Long) {
         try {
             if (store.restoreHistory(entryId, time)) {
-                entries = store.entries.toList()
+                reloadFromStore()
                 toast("Restored the previous version")
             }
         } catch (x: Exception) {
@@ -728,12 +789,63 @@ class VaultController(private val activity: FragmentActivity) {
     fun clearHistory(entryId: String) {
         try {
             if (store.clearHistory(entryId)) {
-                entries = store.entries.toList()
+                reloadFromStore()
                 toast("History cleared")
             }
         } catch (x: Exception) {
             toast("Couldn't clear the history: ${x.message}")
         }
+    }
+
+    // ---------- hidden partition (decoy + second password) ----------
+
+    /** Creates the hidden partition. Returns null on success, an error message otherwise. */
+    fun createHiddenPartition(pw: String, confirm: String, maximum: Boolean): String? {
+        if (busy) return "Another operation is still running."
+        passwordProblem(pw, confirm)?.let { return it }
+        if (!CoreGateway.available) return "The hidden partition needs the native Rust core."
+        if (activePartition != "decoy") return "Unlock the vault with the standard password first."
+        val sk = sessionSk ?: return "No Secret Key in this session."
+        busy = true
+        scope.launch {
+            try {
+                val chars = pw.toCharArray()
+                val ok = withContext(Dispatchers.Default) {
+                    store.createHiddenPartition(chars, sk, maximum)
+                }
+                chars.fill('\u0000')
+                if (ok) {
+                    reloadFromStore()
+                    toast("Hidden partition created - its password now opens a separate vault")
+                } else {
+                    toast("Couldn't create the hidden partition")
+                }
+            } finally {
+                busy = false
+            }
+        }
+        return null
+    }
+
+    /** Removes the hidden partition (its entries are lost). Returns null on success, an error otherwise. */
+    fun removeHiddenPartition(): String? {
+        if (busy) return "Another operation is still running."
+        if (activePartition != "decoy") return "Unlock the vault with the standard password first."
+        busy = true
+        scope.launch {
+            try {
+                val ok = withContext(Dispatchers.Default) { store.removeHiddenPartition() }
+                if (ok) {
+                    reloadFromStore()
+                    toast("Hidden partition removed")
+                } else {
+                    toast("Couldn't remove the hidden partition")
+                }
+            } finally {
+                busy = false
+            }
+        }
+        return null
     }
 
     // ---------- attachments ----------
@@ -764,7 +876,7 @@ class VaultController(private val activity: FragmentActivity) {
                 data = Base64.encodeToString(bytes, Base64.NO_WRAP),
             )
             store.upsert(e.copy(attachments = e.attachments + att))
-            entries = store.entries.toList()
+            reloadFromStore()
             toast("Attached (${bytes.size / 1024} KB)")
         } catch (x: Exception) {
             toast("Couldn't attach the file")
@@ -775,7 +887,7 @@ class VaultController(private val activity: FragmentActivity) {
         val e = find(entryId) ?: return
         try {
             store.upsert(e.copy(attachments = e.attachments.filterNot { it.id == attId }))
-            entries = store.entries.toList()
+            reloadFromStore()
         } catch (x: Exception) {
             toast("Couldn't remove the attachment")
         }
@@ -1014,7 +1126,8 @@ class VaultController(private val activity: FragmentActivity) {
 
     // ---------- password health ----------
 
-    fun healthIssues(): List<HealthCheck.Issue> = HealthCheck.check(entries, System.currentTimeMillis())
+    fun healthIssues(): List<HealthCheck.Issue> =
+        HealthCheck.check(fullEntries(), System.currentTimeMillis())
 
     // ---------- settings ----------
 
@@ -1151,7 +1264,7 @@ class VaultController(private val activity: FragmentActivity) {
         suppressLock = false
         if (uri == null) return
         try {
-            val csv = VaultTransfer.exportRows(entries)
+            val csv = VaultTransfer.exportRows(fullEntries())
             activity.contentResolver.openOutputStream(uri, "wt")!!.use {
                 it.write(Csv.write(csv).toByteArray(Charsets.UTF_8))
             }
@@ -1183,14 +1296,14 @@ class VaultController(private val activity: FragmentActivity) {
                 errorMsg = "No logins found in that CSV. Export from the other password manager as CSV and try again."
                 return
             }
-            val (fresh, dup) = VaultTransfer.newEntries(entries, parsed)
+            val (fresh, dup) = VaultTransfer.newEntries(fullEntries(), parsed)
             if (fresh.isEmpty()) {
                 toast("Nothing new to import" +
                     (if (dup > 0) " ($dup duplicates skipped)" else "") + ".")
                 return
             }
             store.addImported(fresh)
-            entries = store.entries.toList()
+            reloadFromStore()
             // imported entries may contain 2FA seeds: the TOTP lock resets on import
             totpUnlocked = false
             toast(

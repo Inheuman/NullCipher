@@ -163,8 +163,11 @@ class AutofillAuthActivity : FragmentActivity() {
      */
     private fun buildResponse(usernameId: AutofillId?, passwordId: AutofillId?): FillResponse? {
         if (usernameId == null && passwordId == null) return null
+        // Native mode: `entries` is the secret-stripped metadata copy, so the password
+        // gate uses the `pwSet` marker and the password itself is fetched from the core
+        // ONE field at a time, only now, only for the entries actually offered.
         val candidates = c.entries
-            .filter { !it.isNote && (it.username.isNotBlank() || it.password.isNotBlank()) }
+            .filter { !it.isNote && (it.username.isNotBlank() || it.hasPassword) }
             .let { AutofillMatch.ranked(it, webDomain, appPackage) }
             .take(6)
         if (candidates.isEmpty()) return null
@@ -183,7 +186,8 @@ class AutofillAuthActivity : FragmentActivity() {
                 dataset.setValue(usernameId, AutofillValue.forText(e.username), presentation)
             }
             if (passwordId != null) {
-                dataset.setValue(passwordId, AutofillValue.forText(e.password), presentation)
+                val pw = c.revealField(e.id, "password") ?: e.password
+                dataset.setValue(passwordId, AutofillValue.forText(pw), presentation)
             }
             builder.addDataset(dataset.build())
         }

@@ -380,6 +380,69 @@ The app is wired to the core (1.6.7):
   side fail them is a compatibility break and does not ship.
 
 
+## Version 1.8 security notes
+
+### The last JVM key touch is gone: creation happens in Rust
+`CoreVault.createNew(password, secretKey, maximum)` (new UniFFI constructor) derives the
+Argon2id KEK, generates the vault key and wraps it entirely inside Rust; the app-side
+`VaultStore.create` no longer builds a DEK on the JVM at all (it never existed there).
+`SECURITY-NOTES` 1.7 listed that creation gap as a remaining limit — this closes it.
+
+### Process-level memory hardening (native/ironvault-core/src/hardening.rs)
+`hardenProcess()` is called by `CoreGateway` as soon as the native library loads, before
+any key material exists:
+- `setrlimit(RLIMIT_CORE, 0)` — a crash can never write the key or decrypted entries to a
+  core file on disk.
+- `prctl(PR_SET_DUMPABLE, 0)` — the process is marked non-dumpable; ptrace attach by other
+  (same-user) processes is refused, `/proc/self/mem` becomes root-only (the same call
+  Chromium makes on Android).
+- The vault key now lives in a `LockedBuf`: its pages are pinned with `mlock(2)` so the
+  kernel can never swap them out or push them into a compressed swap image (zRAM); the
+  buffer is zeroized and unlocked on `lock()`/drop. If `RLIMIT_MEMLOCK` is too small on a
+  given device the mlock fails gracefully — the key is still native-only and zeroized, just
+  without swap protection.
+
+### Field-level reads: passwords are never loaded in bulk
+The app's UI list is now built from `entriesMetaJson` — the core returns every entry with
+`password`, `totpSecret`, passkey private keys and hidden custom-field values REPLACED by
+markers (`pwSet` / `totpSet` / `masked`). The JVM holds metadata only. At the moment a
+value is revealed the UI asks the core for exactly ONE field (`revealField(id, field)`) —
+and the detail screen shows it only while the finger is held down (press-and-hold reveal;
+release clears it). The editor fetches one full entry (`entryFullJson`); CSV export, the
+health report and the duplicate finder materialize the full list only while that explicit,
+password-gated screen is open. Writes: bulk saves go through `mergeEntriesJson`, which
+re-inherits every stripped secret from the core's stored copy, so a metadata write can
+never erase a value; the editor's full-save can (it fetched the full entry first, so it is
+authoritative). History restores happen inside the core (`restoreHistory`), so old secret
+values never pass through the app.
+
+### Storage padding: the file size reveals a bucket, not a count
+Every sealed blob (decoy AND hidden) is padded to a fixed size bucket
+(16 KiB / 64 KiB / 256 KiB / 1 MiB / 4 MiB / 16 MiB) before encryption: a 4-byte
+big-endian real-length prefix, the JSON entry list, then random filler to the bucket.
+An attacker with the vault file sees only which bucket the vault uses — the entry count
+and the length of every secret are hidden inside the ciphertext. Legacy unpadded blobs
+are still read transparently by both the Rust core and the Kotlin reference reader.
+
+### Multi-layer vault: decoy partition + hidden partition
+`createHiddenPartition(secondPassword)` adds a second, fully independent decryption layer
+to the same vault file: its own random key (`hwrap`, wrapped like the decoy key with the
+same Secret-Key mix), its own Argon2id salt/params (`hsalt`/`hm`/`ht`/`hp`) and its own
+sealed entry list (`hdata`, AAD `ironvault:v4:hdata:$vid:$hrev`).
+- The STANDARD password keeps opening the decoy partition (your everyday accounts); the
+  second password opens the hidden one; wrong passwords return `false` identically for
+  both layers, and password changes / strength changes apply per active layer only.
+- A hidden save re-seals ONLY `hdata` and bumps `hrev` — the decoy blob (which only the
+  decoy key can re-seal) stays valid, and vice versa.
+- Biometric/YubiKey unlock opens whichever partition's key was wrapped when that second
+  factor was set up; removal of the hidden partition is only possible from a decoy
+  session, so a hidden list can never be re-sealed over the decoy blob by mistake.
+- Honest limits: the header field NAMES are not secret, so someone who reads this
+  open-source code and the file can see a hidden partition EXISTS; what stays protected
+  is every byte of its content, behind Argon2id + the second password. The decoy content
+  must be believable — the app starts the hidden partition empty and the decoy partition
+  is whatever you already keep there.
+
 ## Version 1.7 security notes
 
 ### The vault moved into the Rust core

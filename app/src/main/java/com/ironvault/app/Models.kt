@@ -16,18 +16,25 @@ data class Attachment(
 /**
  * A user-defined extra field (card number, passport number, server host, recovery code...).
  * [hidden] fields are masked in the UI until revealed; they are always encrypted at rest.
+ *
+ * [masked] is a NATIVE-MODE marker only: the Rust core's metadata copies replace a hidden
+ * field's value with "" and set `masked: true`, so the app can hold the entry list without
+ * the secret. The marker never reaches a save - the core re-inherits the stored value on
+ * merge and drops the flag (native/ironvault-core/src/vault.rs, merge_entry_secrets).
  */
 data class CustomField(
     val id: String = UUID.randomUUID().toString(),
     val label: String = "",
     val value: String = "",
     val hidden: Boolean = false,
+    val masked: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("label", label)
         .put("value", value)
         .put("hidden", hidden)
+        .putSparse("masked", masked)
 
     companion object {
         fun fromJson(o: JSONObject): CustomField = CustomField(
@@ -35,6 +42,7 @@ data class CustomField(
             label = o.optString("label", ""),
             value = o.optString("value", ""),
             hidden = o.optBoolean("hidden", false),
+            masked = o.optBoolean("masked", false),
         )
     }
 }
@@ -134,7 +142,14 @@ data class PasskeyCredential(
     }
 }
 
-/** A snapshot of an entry as it was BEFORE an edit, kept so a bad edit can be undone. */
+/**
+ * A snapshot of an entry as it was BEFORE an edit, kept so a bad edit can be undone.
+ *
+ * [pwSet] / [totpSet] are NATIVE-MODE markers: the core's metadata copies strip the secret
+ * values and leave the flags behind, so history rows still show "had a password" without
+ * the app holding the old secret itself. The core re-inherits the stored values on merge
+ * and drops the flags (native/ironvault-core/src/vault.rs, merge_entry_secrets).
+ */
 data class HistoryItem(
     val time: Long = 0L, // when this version was replaced by a newer one
     val kind: String = Entry.KIND_LOGIN,
@@ -156,6 +171,8 @@ data class HistoryItem(
     val pwUpdated: Long = 0L,
     val gen: GenRule? = null,
     val passkey: PasskeyCredential? = null,
+    val pwSet: Boolean = false,
+    val totpSet: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("time", time)
@@ -178,6 +195,8 @@ data class HistoryItem(
         .put("pwUpdated", pwUpdated)
         .putSparse("gen", gen?.toJson())
         .putSparse("passkey", passkey?.toJson())
+        .putSparse("pwSet", pwSet)
+        .putSparse("totpSet", totpSet)
 
     companion object {
         fun fromJson(o: JSONObject): HistoryItem = HistoryItem(
@@ -201,6 +220,8 @@ data class HistoryItem(
             pwUpdated = o.optLong("pwUpdated", 0L),
             gen = GenRule.fromJson(o.optJSONObject("gen")),
             passkey = PasskeyCredential.fromJson(o.optJSONObject("passkey")),
+            pwSet = o.optBoolean("pwSet", false),
+            totpSet = o.optBoolean("totpSet", false),
         )
 
         /** Snapshot of a stored version; attachments are deliberately NOT kept (size limits). */
@@ -260,6 +281,13 @@ data class Entry(
     val attachments: List<Attachment> = emptyList(),
     /** Previous versions, newest first (capped by VaultStore). */
     val history: List<HistoryItem> = emptyList(),
+    /**
+     * NATIVE-MODE markers: the core's metadata copies strip the password / authenticator
+     * key and set these instead, so the UI still knows a value EXISTS without holding it.
+     * The core re-inherits the stored values on merge and drops the flags.
+     */
+    val pwSet: Boolean = false,
+    val totpSet: Boolean = false,
 ) {
     companion object {
         const val KIND_LOGIN = "login"
@@ -303,6 +331,8 @@ data class Entry(
             passkey = PasskeyCredential.fromJson(o.optJSONObject("passkey")),
             attachments = readAttachments(o.optJSONArray("attachments")),
             history = readHistory(o.optJSONArray("history")),
+            pwSet = o.optBoolean("pwSet", false),
+            totpSet = o.optBoolean("totpSet", false),
         )
 
         /** Unknown kinds from a newer version degrade to login, never crash. */
@@ -354,6 +384,15 @@ data class Entry(
 
     val isNote: Boolean get() = kind == KIND_NOTE
 
+    /**
+     * True when a password exists - either materialized here or (native metadata mode)
+     * kept in the core behind the pwSet marker.
+     */
+    val hasPassword: Boolean get() = password.isNotBlank() || pwSet
+
+    /** Same idea as hasPassword, for the authenticator key. */
+    val hasTotp: Boolean get() = totpSecret.isNotBlank() || totpSet
+
     /** True when the entry was deleted and is waiting in the trash. */
     val isTrashed: Boolean get() = trashedAt > 0L
 
@@ -386,6 +425,8 @@ data class Entry(
         .put("pwUpdated", pwUpdated)
         .putSparse("gen", gen?.toJson())
         .putSparse("passkey", passkey?.toJson())
+        .putSparse("pwSet", pwSet)
+        .putSparse("totpSet", totpSet)
         .put("attachments", JSONArray().also { arr -> attachments.forEach { arr.put(it.toJson()) } })
         .put("history", JSONArray().also { arr -> history.forEach { arr.put(it.toJson()) } })
 }

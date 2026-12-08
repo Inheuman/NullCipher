@@ -22,9 +22,17 @@ import java.security.GeneralSecurityException
  *
  * Native core: when the Rust library is present ([CoreGateway.available]), the vault key AND
  * the decrypted entry list live inside the Rust core (`native/ironvault-core`, CoreVault over
- * UniFFI) in native memory, zeroized on lock/drop - they never sit on the JVM heap. The
- * pure-Kotlin path below remains the golden-vector-tested reference and is used automatically
- * when the native library is missing (unit tests, builds without Rust).
+ * UniFFI) in native memory, zeroized on lock/drop - they never sit on the JVM heap. Creation,
+ * unlocking and re-wrapping all happen inside the Rust core; the process additionally disables
+ * core dumps + ptrace and keeps the key in an mlock'ed buffer, so it can never hit swap or a
+ * core file. The UI reads a SECRET-STRIPPED metadata copy of the entries (markers `pwSet` /
+ * `totpSet` / `masked`) and asks the core for ONE field at a time ([revealField]) at the
+ * moment it is revealed - passwords are never loaded into the app in bulk. Multi-layer
+ * vaults: [createHiddenPartition] adds a second, independent decryption layer - the standard
+ * password opens a decoy partition, a second password opens the hidden one. Sealed blobs are
+ * padded to fixed size buckets, so the file size reveals a bucket, never the entry count.
+ * The pure-Kotlin path below remains the golden-vector-tested reference and is used
+ * automatically when the native library is missing (unit tests, builds without Rust).
  */
 class VaultStore(private val file: File) {
 
@@ -165,6 +173,21 @@ class VaultStore(private val file: File) {
     }
 
     fun create(password: CharArray, secretKey: ByteArray, maximum: Boolean = false) {
+        if (CoreGateway.available) {
+            // Everything - Argon2id, key generation, the wrap - happens inside the Rust
+            // core; neither the master password nor the vault key ever exists on the JVM.
+            val pw = password.clone()
+            val cv = try {
+                CoreVault.createNew(String(pw), secretKey, maximum)
+            } finally {
+                pw.fill('\u0000')
+            }
+            core = cv
+            nativeUnlocked = true
+            writeText(cv.sealFile())
+            entries = mutableListOf()
+            return
+        }
         val salt = VaultCrypto.randomBytes(16)
         val (m, t, p) = paramsFor(maximum)
         val kek = deriveKek(password, salt, m, t, p, secretKey)
@@ -184,29 +207,8 @@ class VaultStore(private val file: File) {
             .put("p", p)
             .put("wrap", b64(wrap))
         entries = mutableListOf()
-        if (native) {
-            // The freshly generated vault key briefly exists on the JVM here (the Rust
-            // core has no create() - creation reuses the Kotlin reference envelope code).
-            // It is handed to the core and wiped immediately; every later unlock keeps the
-            // key and the decrypted entries inside Rust memory only.
-            writeText(headerText())
-            header = null
-            val adopted = try {
-                val cv = CoreVault.fromFile(file.readText())
-                val ok = cv.unlockWithDek(newDek)
-                if (ok) cv else {
-                    cv.close()
-                    throw GeneralSecurityException("native core rejected the new vault key")
-                }
-            } finally {
-                newDek.fill(0)
-            }
-            core = adopted
-            nativeUnlocked = true
-        } else {
-            dek = newDek
-            save()
-        }
+        dek = newDek
+        save()
     }
 
     /** Returns false for a wrong password / Secret Key. Throws if the vault file is unreadable. */
@@ -284,9 +286,14 @@ class VaultStore(private val file: File) {
         }
     }
 
-    /** Parses the entry list held inside the native core into Kotlin [Entry]s for the UI. */
+    /**
+     * Parses the entry list held inside the native core into Kotlin [Entry]s for the
+     * UI - the SECRET-STRIPPED metadata copy (`entriesMetaJson`): passwords, TOTP
+     * seeds, passkey private keys and hidden custom-field values stay in the core;
+     * the copy carries `pwSet` / `totpSet` / `masked` markers instead.
+     */
     private fun loadEntriesFromCore() {
-        val json = core!!.entriesJson()
+        val json = core!!.entriesMetaJson()
         val arr = JSONArray(json)
         val list = mutableListOf<Entry>()
         for (i in 0 until arr.length()) list.add(Entry.fromJson(arr.getJSONObject(i)))
@@ -305,13 +312,28 @@ class VaultStore(private val file: File) {
             } else {
                 VaultCrypto.open(d, b64d(h.getString("data")), aadDataLegacy)
             }
-            val arr = JSONArray(String(plain, Charsets.UTF_8))
+            val arr = JSONArray(String(stripStoragePadding(plain), Charsets.UTF_8))
             for (i in 0 until arr.length()) list.add(Entry.fromJson(arr.getJSONObject(i)))
             plain.fill(0)
         }
         dek = d
         entries = list
         return true
+    }
+
+    /**
+     * Sealed blobs written by the Rust core are PADDED to a fixed size bucket
+     * (4-byte big-endian real length + JSON array + random filler) so the file size
+     * never reveals the entry count. Legacy blobs are the raw JSON array, which
+     * always starts with `[`. The Kotlin reference reader handles both formats.
+     */
+    private fun stripStoragePadding(plain: ByteArray): ByteArray {
+        if (plain.isEmpty() || plain[0] == '['.code.toByte()) return plain
+        if (plain.size < 4 + 2) throw GeneralSecurityException("damaged vault data")
+        val n = ((plain[0].toInt() and 0xFF) shl 24) or ((plain[1].toInt() and 0xFF) shl 16) or
+            ((plain[2].toInt() and 0xFF) shl 8) or (plain[3].toInt() and 0xFF)
+        if (n < 2 || 4 + n > plain.size) throw GeneralSecurityException("damaged vault data")
+        return plain.copyOfRange(4, 4 + n)
     }
 
     fun lock() {
@@ -329,7 +351,49 @@ class VaultStore(private val file: File) {
         if (native) core?.dekCopy() ?: throw IllegalStateException("locked")
         else (dek ?: throw IllegalStateException("locked")).copyOf()
 
+    /**
+     * Saves one entry.
+     *
+     * Kotlin mode: snapshots the previous version into the history, then bulk-saves.
+     * Native mode: the incoming entry is the METADATA copy whenever it carries the
+     * core's markers (`pwSet` / `totpSet`), e.g. after a favourite / tag / attachment
+     * change - such writes go through [save]'s merge, which re-inherits the stripped
+     * secrets and does NOT create a history snapshot (metadata churn would otherwise
+     * flood the history with secret-less snapshots). A metadata-free entry (the
+     * editor's save, which materialized the full entry first, or a brand-new entry)
+     * replaces the stored entry wholesale WITH a history snapshot - so the editor can
+     * also clear a secret, and undo keeps the old password inside the core.
+     */
     fun upsert(e: Entry) {
+        if (native) {
+            val cv = core ?: throw IllegalStateException("locked")
+            if (!nativeUnlocked) throw IllegalStateException("locked")
+            if (e.pwSet || e.totpSet) {
+                // metadata-only change (favourite / tag / attachment / sign counter):
+                // apply it to the app list, then let save()'s merge re-inherit the
+                // stripped secrets from the core - no history snapshot for metadata churn
+                val i = entries.indexOfFirst { it.id == e.id }
+                if (i >= 0) entries[i] = e else entries.add(e)
+                save()
+                return
+            }
+            val old = if (entries.any { it.id == e.id }) {
+                runCatching { entryFull(e.id) }.getOrNull()
+            } else {
+                null
+            }
+            val stamped = if (old != null) {
+                e.copy(history = (listOf(HistoryItem.of(old, System.currentTimeMillis())) + old.history)
+                    .take(historyPerEntry))
+            } else {
+                e
+            }
+            cv.upsertEntryFull(stamped.toJson().toString())
+            writeText(cv.sealFile())
+            loadEntriesFromCore()
+            afterSave?.invoke()
+            return
+        }
         val i = entries.indexOfFirst { it.id == e.id }
         if (i >= 0) {
             // keep the previously stored versions so a bad edit can be undone
@@ -343,8 +407,20 @@ class VaultStore(private val file: File) {
         save()
     }
 
-    /** Rolls an entry back to one of its stored previous versions. The current version is kept in history. */
+    /**
+     * Rolls an entry back to one of its stored previous versions. The current version
+     * is kept in history. NATIVE mode: the restore happens INSIDE the core, so the old
+     * secret values never pass through the app (the metadata copy carries no secrets).
+     */
     fun restoreHistory(id: String, time: Long): Boolean {
+        if (native) {
+            val cv = core ?: return false
+            if (!nativeUnlocked) return false
+            if (!cv.restoreHistory(id, time)) return false
+            writeText(cv.sealFile())
+            loadEntriesFromCore()
+            return true
+        }
         val i = entries.indexOfFirst { it.id == id }
         if (i < 0) return false
         val cur = entries[i]
@@ -379,12 +455,169 @@ class VaultStore(private val file: File) {
 
     /** Deletes ALL stored previous versions of an entry, without snapshotting the current one. */
     fun clearHistory(id: String): Boolean {
+        if (native) {
+            val cv = core ?: return false
+            if (!nativeUnlocked) return false
+            if (!cv.clearHistory(id)) return false
+            writeText(cv.sealFile())
+            loadEntriesFromCore()
+            return true
+        }
         val i = entries.indexOfFirst { it.id == id }
         if (i < 0) return false
         if (entries[i].history.isEmpty()) return true
         entries[i] = entries[i].copy(history = emptyList())
         save()
         return true
+    }
+
+    // ------------------------------ field-level reads ------------------------------
+    // (native mode: ONE field at a time, decrypted at the moment the UI reveals it)
+
+    /**
+     * ONE full entry, secrets included - for the editor (and explicit exports). The
+     * caller must treat the result as short-lived UI state, never a cache. Kotlin
+     * mode simply returns the (always-full) stored entry.
+     */
+    fun entryFull(id: String): Entry? {
+        if (native) {
+            val cv = core ?: return null
+            if (!nativeUnlocked) return null
+            return try {
+                Entry.fromJson(JSONObject(cv.entryFullJson(id)))
+            } catch (e: Exception) {
+                null
+            }
+        }
+        return entries.firstOrNull { it.id == id }
+    }
+
+    /**
+     * ONE secret field of ONE entry at the moment it is revealed: `password`,
+     * `totpSecret`, `notes`, `passkeyPkcs8`, `cf:<customFieldId>` or
+     * `attachment:<attachmentId>`. Kotlin mode reads the (always-full) stored entry.
+     */
+    fun revealField(id: String, field: String): String? {
+        if (native) {
+            val cv = core ?: return null
+            if (!nativeUnlocked) return null
+            return try {
+                cv.revealField(id, field)
+            } catch (e: Exception) {
+                null
+            }
+        }
+        val e = entries.firstOrNull { it.id == id } ?: return null
+        return when (field) {
+            "password" -> e.password
+            "totpSecret" -> e.totpSecret
+            "notes" -> e.notes
+            "passkeyPkcs8" -> e.passkey?.privateKeyPkcs8
+            else -> {
+                if (field.startsWith("cf:")) {
+                    val cfId = field.removePrefix("cf:")
+                    e.customFields.firstOrNull { it.id == cfId }?.value
+                } else if (field.startsWith("attachment:")) {
+                    val attId = field.removePrefix("attachment:")
+                    e.attachments.firstOrNull { it.id == attId }?.data
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    /**
+     * Fully materialized copies of every entry - ONLY for explicit user-requested
+     * bulk operations (CSV export, the health report, the duplicate finder). This is
+     * the one place where all secrets legitimately cross to the JVM at once.
+     */
+    fun entriesFull(): List<Entry> {
+        if (native) {
+            val cv = core ?: return entries
+            if (!nativeUnlocked) return entries
+            return try {
+                val arr = JSONArray(cv.entriesJson())
+                val list = mutableListOf<Entry>()
+                for (i in 0 until arr.length()) list.add(Entry.fromJson(arr.getJSONObject(i)))
+                list
+            } catch (e: Exception) {
+                entries
+            }
+        }
+        return entries
+    }
+
+    /**
+     * The authenticator keys of the active partition, keyed by entry id. Native mode
+     * fetches them in one narrow call (the TOTP rows and the widget need them while
+     * the vault is open); Kotlin mode derives the map from the full entry list.
+     */
+    fun totpSecrets(): Map<String, String> {
+        if (native) {
+            val cv = core ?: return emptyMap()
+            if (!nativeUnlocked) return emptyMap()
+            return try {
+                val o = JSONObject(cv.totpSecretsJson())
+                val m = mutableMapOf<String, String>()
+                for (k in o.keys()) m[k] = o.getString(k)
+                m
+            } catch (e: Exception) {
+                emptyMap()
+            }
+        }
+        return entries.filter { it.totpSecret.isNotBlank() }.associate { it.id to it.totpSecret }
+    }
+
+    // ------------------------------ hidden partition ------------------------------
+    // A multi-layer vault keeps a SECOND, fully independent key wrap and entry list in
+    // the same file: the standard (decoy) password opens mundane accounts, a second
+    // password opens the hidden partition, and wrong passwords look identical for both.
+
+    /** "decoy" or "hidden" - which layer is currently open. Kotlin mode is always decoy. */
+    fun activePartition(): String =
+        if (native) core?.activePartition() ?: "decoy" else "decoy"
+
+    /** True when the vault file contains a hidden partition. Kotlin mode: never. */
+    fun hasHiddenPartition(): Boolean =
+        if (native) core?.hasHiddenPartition() ?: false else false
+
+    /**
+     * Creates the hidden partition with its own password. Must be called while
+     * unlocked with the DECOY password. Returns false when the vault is locked, the
+     * partition exists already, or the native core is unavailable.
+     */
+    fun createHiddenPartition(password: CharArray, secretKey: ByteArray, maximum: Boolean): Boolean {
+        if (!native) return false
+        val cv = core ?: return false
+        if (!nativeUnlocked) return false
+        val pw = password.clone()
+        return try {
+            writeText(cv.createHiddenPartition(String(pw), secretKey, maximum))
+            loadEntriesFromCore()
+            true
+        } catch (e: Exception) {
+            false
+        } finally {
+            pw.fill('\u0000')
+        }
+    }
+
+    /**
+     * Removes the hidden partition. Must be called while unlocked with the DECOY
+     * password (the hidden entries become unrecoverable - the caller confirms that).
+     */
+    fun removeHiddenPartition(): Boolean {
+        if (!native) return false
+        val cv = core ?: return false
+        if (!nativeUnlocked) return false
+        return try {
+            writeText(cv.removeHiddenPartition())
+            loadEntriesFromCore()
+            true
+        } catch (e: Exception) {
+            false
+        }
     }
 
     // ------------------------------ trash / recycle bin ------------------------------
@@ -459,7 +692,10 @@ class VaultStore(private val file: File) {
         if (native) {
             val cv = core ?: throw IllegalStateException("locked")
             if (!nativeUnlocked) throw IllegalStateException("locked")
-            cv.setEntriesJson(json)
+            // The app's list is the metadata copy: the core re-inherits every stripped
+            // secret from its stored state (and drops entries missing from the list,
+            // exactly like the old wholesale replacement did).
+            cv.mergeEntriesJson(json)
             writeText(cv.sealFile())
         } else {
             val d = dek ?: throw IllegalStateException("locked")

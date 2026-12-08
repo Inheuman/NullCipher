@@ -23,6 +23,9 @@ base64 = "0.22"
 getrandom = "0.2"
 serde_json = { version = "1", features = ["preserve_order"] }
 uniffi = { version = "0.33", features = ["build"] }
+# mlock / munlock / setrlimit / prctl for the memory hardening (hardening.rs).
+# Already in the lock file as a transitive dependency of getrandom.
+libc = "0.2"
 
 [features]
 # Enables the `uniffi-bindgen` helper binary used to generate Kotlin bindings.

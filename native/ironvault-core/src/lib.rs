@@ -9,8 +9,17 @@
 //!
 //! Design rules:
 //!  - The vault key (DEK) and the decrypted entry list live in native memory and are
-//!    zeroized on drop / on `lock()`. The master password only crosses the FFI once
+//!    zeroized on drop / on `lock()`. The DEK additionally sits in an `mlock`'ed buffer
+//!    (`hardening.rs`), and the process disables core dumps and ptrace (`hardenProcess`,
+//!    which the app calls at startup). The master password only crosses the FFI once
 //!    per unlock/verification and is zeroized right after use.
+//!  - Field-level reads: the app holds a secret-stripped metadata copy of the entries
+//!    (`entriesMetaJson`) and asks for ONE field at a time (`revealField`) at the
+//!    moment the UI reveals it - passwords are never loaded into the app in bulk.
+//!  - Multi-layer vaults: `createHiddenPartition` adds a second, independent key wrap
+//!    and entry list; the decoy password shows the mundane accounts, the second
+//!    password opens the hidden partition, and every sealed blob is padded to a fixed
+//!    size bucket so the file size reveals nothing about the entry count.
 //!  - No file I/O here: the app hands in the vault file text and writes the returned
 //!    header text back itself (atomic write stays on the Kotlin side).
 //!  - Only audited primitives: Argon2id, AES-256-GCM, HMAC-SHA256/1/512 (RustCrypto).
@@ -20,6 +29,7 @@
 mod autofill;
 mod crypto;
 mod error;
+mod hardening;
 mod kit;
 mod rng;
 mod totp;
@@ -32,6 +42,7 @@ pub use autofill::{
 };
 pub use crypto::{aead_open, aead_seal, derive_key, mix_keys, KEY_LEN, NONCE_LEN};
 pub use error::CoreError;
+pub use hardening::{harden, LockedBuf};
 pub use kit::{kit_is_kit_file, kit_open, kit_seal};
 pub use totp::{
     base32_decode, base32_encode, code_b32, code_raw, parse_uri, totp_base32_decode,

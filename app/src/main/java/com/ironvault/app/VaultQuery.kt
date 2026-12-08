@@ -49,13 +49,21 @@ object VaultQuery {
         Sort.RECENT -> entries.sortedByDescending { it.pwUpdated }
         Sort.WEAKEST -> entries.sortedWith(
             compareBy<Entry> {
-                if (it.password.isBlank()) 999 else PasswordStrength.evaluate(it.password).score
+                when {
+                    // native metadata mode: the password lives in the core - rank as
+                    // "unknown strength" (between the evaluated scores and blank)
+                    it.password.isBlank() && it.pwSet -> 500
+                    it.password.isBlank() -> 999
+                    else -> PasswordStrength.evaluate(it.password).score
+                }
             }.thenBy { it.title.lowercase() }
         )
         Sort.PASSWORD_AGE -> entries.sortedWith(
             compareBy<Entry> {
                 // unknown ages last: entries saved before pwUpdated existed
-                if (it.password.isBlank() || it.pwUpdated <= 0L) Long.MAX_VALUE else it.pwUpdated
+                if (it.password.isBlank() && !it.pwSet) Long.MAX_VALUE
+                else if (it.pwUpdated <= 0L) Long.MAX_VALUE
+                else it.pwUpdated
             }
         )
     }
