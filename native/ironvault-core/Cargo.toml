@@ -51,8 +51,11 @@ opt-level = 2
 overflow-checks = true
 codegen-units = 1
 lto = "thin"
-# No debug info, no symbol names in the shipped core: build paths, source file
-# names and function names are useful to an attacker probing the binary and are
-# pure bloat here (panic messages keep working; backtraces get addresses only).
+# No debug info in the shipped core: DWARF carries build paths and source file
+# names - pure bloat and free recon for an attacker probing the binary (panic
+# messages keep working; backtraces get addresses only). Symbols must stay:
+# `strip = "symbols"` deletes the __UNIFFI_METADATA_* export that
+# `uniffi-bindgen generate --library` scans for, so binding generation fails
+# with "No UniFFI metadata found" and CI's bindings check goes red.
 debug = false
-strip = "symbols"
+strip = "debuginfo"

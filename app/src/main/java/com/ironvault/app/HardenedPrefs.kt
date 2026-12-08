@@ -56,9 +56,10 @@ object HardenedPrefs {
         }
     }
 
-    /** Builds the blob (prefs JSON + tag). Pure. */
-    fun build(prefsJson: String, mac: (String) -> String): String {
-        val tag = mac(prefsJson)
+    /** Builds the blob (prefs JSON + tag). Pure. The MAC function may fail
+     *  (Keystore unavailable) - callers treat a null tag as "skip persisting". */
+    fun build(prefsJson: String, mac: (String) -> String?): String {
+        val tag = mac(prefsJson) ?: throw IllegalStateException("MAC unavailable - hardened copy skipped")
         return JSONObject()
             .put("p", JSONObject(prefsJson))
             .put("m", tag)

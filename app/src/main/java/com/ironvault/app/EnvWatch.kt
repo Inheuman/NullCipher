@@ -83,7 +83,7 @@ object EnvWatch {
         val am = ctx.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
             ?: return emptyList()
         am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-            .filter { (it.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0L }
+            .filter { (it.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0 }
             .mapNotNull { it.resolveInfo?.loadLabel(ctx.packageManager)?.toString() }
             .distinct()
     } catch (e: Exception) {

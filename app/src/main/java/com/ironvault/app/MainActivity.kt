@@ -1,5 +1,6 @@
 package com.ironvault.app
 
+import android.app.Activity
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -169,17 +170,24 @@ class MainActivity : FragmentActivity() {
             decor.setAccessibilityDataSensitive(View.ACCESSIBILITY_DATA_SENSITIVE_YES)
         }
         // no task-switcher thumbnail either (FLAG_SECURE already blanks it; this
-        // removes the screenshot machinery entirely, Android 12+)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            window.setRecentsScreenshotEnabled(false)
+        // removes the screenshot machinery entirely, Android 13+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
         }
-        // if anything starts capturing the screen anyway (a projection the system
-        // allows), lock immediately - belt and braces on top of FLAG_SECURE
+        // Android 14+: if a screenshot is taken anyway (some vendor builds let one
+        // through despite FLAG_SECURE), lock immediately - belt and braces. Backed
+        // by the DETECT_SCREEN_CAPTURE permission (normal, non-network: the air-gap
+        // invariant in AirGap.kt is untouched).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            window.addOnScreenCaptureCallback(
-                androidx.core.content.ContextCompat.getMainExecutor(this)
-            ) {
-                if (::c.isInitialized && !c.suppressLock) c.lock()
+            try {
+                registerScreenCaptureCallback(
+                    androidx.core.content.ContextCompat.getMainExecutor(this),
+                    Activity.ScreenCaptureCallback {
+                        if (::c.isInitialized && !c.suppressLock) c.lock()
+                    }
+                )
+            } catch (e: Exception) {
+                // a vendor ROM rejected the registration; FLAG_SECURE remains the guard
             }
         }
     }
