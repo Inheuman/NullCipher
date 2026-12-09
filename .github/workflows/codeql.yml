@@ -29,25 +29,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # gradle/actions/setup-gradle v4.4.4 (the same commit-pinned action every
-      # build.yml job uses). This repository ships no Gradle wrapper, so CodeQL's
-      # autobuild falls back to whatever `gradle` is preinstalled on the runner
-      # image (8.6 on ubuntu-26.04) - and AGP 8.7.3 hard-fails any Gradle below
-      # 8.9 ("Minimum supported Gradle version is 8.9"), which killed the
-      # autobuild before a single Kotlin file was compiled. Pinning the exact
-      # Gradle version the other jobs use keeps the CodeQL build identical to
-      # the build.yml environment.
-      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1
-        with:
-          gradle-version: '8.9'
-
-      # github/codeql-action v4.39.5
+      # github/codeql-action v4.39.5 - buildless ("build-mode: none") Java/Kotlin
+      # extraction. The previous autobuild invoked ./gradlew; with no wrapper
+      # committed, the wrapper that materialized in the workspace resolved to the
+      # runner image's preinstalled Gradle 8.6, and AGP 8.7.3 hard-rejects anything
+      # below 8.9 ("Minimum supported Gradle version is 8.9" inside
+      # com.android.internal.version-check) - before a single Kotlin file compiled.
+      # A real build would also drag the cargo-ndk Rust cross-compile (preBuild
+      # depends on buildIronvaultCoreNative) into the scan job - none of which
+      # contributes anything to analyzing Kotlin/Java source. Buildless extraction
+      # parses the sources directly: no Gradle invocation, no wrapper-version drift
+      # when runner images update their preinstalled Gradle, no native toolchain
+      # needed in the scan job. (The repo now ships a committed wrapper pinned at
+      # 8.9 anyway, so any real ./gradlew consumer - Android Studio, local builds -
+      # is deterministic and integrity-checked too.)
       - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
         with:
           languages: java-kotlin
-
-      # github/codeql-action v4.39.5
-      - uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934
+          build-mode: none
 
       # github/codeql-action v4.39.5
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934
