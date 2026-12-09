@@ -118,6 +118,14 @@ const DENIED_SYSCALLS: [libc::c_long; 6] = [
     323, // userfaultfd
 ];
 
+// 32-bit ABIs (armeabi-v7a, x86) use different syscall numbers. Rather than guess them
+// (a wrong number would block a syscall the app needs), the seccomp deny-list is simply
+// not installed there: the table is empty and install_seccomp_deny_list() returns early.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const AUDIT_ARCH: u32 = 0;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const DENIED_SYSCALLS: [libc::c_long; 0] = [];
+
 /// Applies the process-wide hardening (core dumps off, non-dumpable, seccomp
 /// deny-list). Cheap to call repeatedly - the work happens only once. Returns true
 /// when this call performed it.
@@ -185,6 +193,9 @@ pub fn harden() -> bool {
 /// exposed (hidden) for tests, which run each test in its own thread.
 #[doc(hidden)]
 pub fn install_seccomp_deny_list() {
+    if DENIED_SYSCALLS.is_empty() {
+        return; // 32-bit ABI: no verified syscall table, skip (best-effort defence)
+    }
     // seccomp_data layout: syscall nr @ offset 0, audit arch @ offset 4 - the two
     // fields this filter reads. Everything else (ip, args) is irrelevant here.
     let inst = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
@@ -302,7 +313,7 @@ impl LockedBuf {
             while written < len {
                 let n = libc::write(fd, bytes[written..].as_ptr().cast(), len - written);
                 if n <= 0 {
-                    if *libc::__errno_location() == libc::EINTR {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                         continue;
                     }
                     libc::close(fd);
@@ -423,7 +434,7 @@ impl LockedBuf {
                         off as libc::off_t,
                     );
                     if n <= 0 {
-                        if *libc::__errno_location() == libc::EINTR {
+                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                             continue;
                         }
                         break;
