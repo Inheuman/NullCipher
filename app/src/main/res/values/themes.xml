@@ -2,5 +2,6 @@
     <style name="Theme.IronVault" parent="android:Theme.DeviceDefault.DayNight">
         <item name="android:windowActionBar">false</item>
         <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/window_bg</item>
     </style>
 </resources>

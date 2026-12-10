@@ -16,7 +16,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -41,6 +47,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -57,6 +64,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
@@ -73,6 +84,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -80,6 +92,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -293,7 +306,7 @@ fun PlainField(
 
 @Composable
 fun FieldRow(label: String, value: String, trailing: @Composable RowScope.() -> Unit = {}) {
-    Card(Modifier.fillMaxWidth()) {
+    Panel {
         Row(
             Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -348,7 +361,7 @@ fun SecretCanvasText(text: String, style: TextStyle = MaterialTheme.typography.b
 /** Like [FieldRow], but the value is drawn on a Canvas (see [SecretCanvasText]). */
 @Composable
 fun FieldRowSecret(label: String, value: String, trailing: @Composable RowScope.() -> Unit = {}) {
-    Card(Modifier.fillMaxWidth()) {
+    Panel {
         Row(
             Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -362,29 +375,161 @@ fun FieldRowSecret(label: String, value: String, trailing: @Composable RowScope.
     }
 }
 
+/** The app's standard bordered surface (replaces the default filled Card everywhere). */
+@Composable
+fun Panel(modifier: Modifier = Modifier, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        content = content,
+    )
+}
+
+/** Small all-caps section heading used to group cards (Settings) and lists. */
+@Composable
+fun SectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text.uppercase(),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.padding(start = 4.dp, top = 20.dp, bottom = 2.dp),
+    )
+}
+
+/** A round monochrome badge with the first letter of [text] - the entry "avatar". */
+@Composable
+fun LetterAvatar(text: String, size: androidx.compose.ui.unit.Dp = 42.dp) {
+    Box(
+        Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text.trim().firstOrNull()?.uppercase() ?: "?",
+            color = MaterialTheme.colorScheme.onPrimary,
+            style = MaterialTheme.typography.titleMedium,
+        )
+    }
+}
+
 /**
  * The hostile-environment banner: USB debugging on, screen-reading accessibility
- * services, a third-party keyboard. Refreshed on resume by the controller; shown on
- * the lock screen and the vault home so it is seen BEFORE any secret is revealed.
+ * services, a third-party keyboard, overlay-capable apps. Refreshed on resume by the
+ * controller; shown on the lock screen and the vault home so it is seen BEFORE any
+ * secret is revealed. Tapping the overlay-apps line opens the list of those apps.
  */
 @Composable
 fun EnvBanner(c: VaultController) {
-    if (c.envWarnings.isEmpty()) return
-    Card(
-        Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+    var showApps by remember { mutableStateOf(false) }
+    if (c.envWarnings.isEmpty() && c.overlayApps.isEmpty()) return
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
     ) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                "Heads up - your environment:",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-            )
+        Column(
+            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.Warning, null, Modifier.size(18.dp))
+                Text("Heads up - your environment", style = MaterialTheme.typography.labelLarge)
+            }
             c.envWarnings.forEach { w ->
-                Text(w, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                Text(w, style = MaterialTheme.typography.bodySmall)
+            }
+            if (c.overlayApps.isNotEmpty()) {
+                val names = c.overlayApps.map { it.label }
+                val shown = names.take(4).joinToString(", ") +
+                    if (names.size > 4) " and ${names.size - 4} more" else ""
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable { showApps = true }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "${names.size} app(s) can draw over other apps: $shown. They could fake or " +
+                                "capture what you tap.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text("Tap to see the list", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Icon(Icons.Default.KeyboardArrowRight, null)
+                }
             }
         }
     }
+    if (showApps) OverlayAppsDialog(c.overlayApps) { showApps = false }
+}
+
+/** Names of every app that can draw over others; tap one to open its system app page. */
+@Composable
+fun OverlayAppsDialog(apps: List<Posture.OverlayApp>, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    fun open(intent: android.content.Intent): Boolean = try {
+        ctx.startActivity(intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    } catch (e: Exception) {
+        false
+    }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Apps that can draw over other apps") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "Tap an app to open its settings (you can uninstall it there). Uninstall the ones you don't explicitly trust.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(
+                    Modifier
+                        .padding(top = 8.dp)
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    apps.forEach { app ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .clickable {
+                                    open(
+                                        android.content.Intent(
+                                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            android.net.Uri.parse("package:${app.packageName}"),
+                                        )
+                                    )
+                                }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            LetterAvatar(app.label, 34.dp)
+                            Text(app.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                            Icon(Icons.Default.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val ok = open(android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+                if (!ok) open(android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_APPLICATIONS_SETTINGS))
+            }) { Text("Open system list") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
+    )
 }
 
 // ---------------------------------------------------------------- setup / lock
@@ -393,60 +538,128 @@ fun EnvBanner(c: VaultController) {
 fun SetupScreen(c: VaultController) {
     var pw by remember { mutableStateOf("") }
     var pw2 by remember { mutableStateOf("") }
+    // in-app keyboard buffers (used when the secure keyboard is on, which is the default)
+    val sPw = remember { SecureTextState() }
+    val sPw2 = remember { SecureTextState() }
+    var active by remember { mutableIntStateOf(0) } // 0 = password, 1 = confirmation
     var maximum by remember { mutableStateOf(false) }
+    val secure = c.secureKeyboardOn
+
+    fun textOf(st: SecureTextState): String {
+        val chars = st.chars()
+        val t = String(chars)
+        chars.fill('\u0000')
+        return t
+    }
+    val pwText = if (secure) textOf(sPw) else pw
+    val pw2Text = if (secure) textOf(sPw2) else pw2
+    val create = {
+        c.createVault(pwText, pw2Text, maximum)
+        Unit
+    }
+
     Scaffold { pad ->
         Column(
             Modifier
                 .fillMaxSize()
                 .padding(pad)
                 .imePadding()
-                .padding(24.dp)
+                .padding(horizontal = 24.dp, vertical = 16.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            Spacer(Modifier.height(8.dp))
+            Box(
+                Modifier.size(56.dp).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.primary),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Icons.Default.Lock, null, tint = MaterialTheme.colorScheme.onPrimary) }
             Text("Create your vault", style = MaterialTheme.typography.headlineMedium)
             Text(
                 "Your master password encrypts everything on this device. It is never stored or sent " +
-                    "anywhere and it CAN'T be recovered - if you forget it, the vault is gone. " +
-                    "Use a long passphrase (4+ random words)."
+                    "anywhere and it can't be recovered. Use a long passphrase (4+ random words).",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            SecretField(pw, { pw = it }, "Master password")
-            SecretField(pw2, { pw2 = it }, "Confirm master password", ImeAction.Done) { c.createVault(pw, pw2, maximum) }
-            Text("${pw.length} characters (12 or more required)", style = MaterialTheme.typography.bodySmall)
-            val strength = if (pw.isBlank()) null else PasswordStrength.evaluate(pw)
-            strength?.let { s ->
-                Text(
-                    "Strength: ${s.label}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = when {
-                        s.score >= PasswordStrength.REQUIRED_SCORE -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.error
+
+            if (secure) {
+                // two "slots" that show the length only; the keyboard below types into the active one
+                listOf("Master password" to sPw, "Confirm master password" to sPw2).forEachIndexed { i, (label, st) ->
+                    Surface(
+                        onClick = { active = i },
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(
+                            if (active == i) 2.dp else 1.dp,
+                            if (active == i) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    if (st.length == 0) "Tap to type" else "\u2022".repeat(st.length.coerceAtMost(32)),
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                            }
+                            Text("${st.length}", style = MaterialTheme.typography.labelLarge)
+                        }
                     }
+                }
+                SecureSecretField(
+                    if (active == 0) sPw else sPw2,
+                    if (active == 0) "Master password" else "Confirm master password",
+                    randomizeOrder = c.paranoidOn,
+                    onDone = { if (active == 0) active = 1 else create() },
                 )
-                s.warnings.forEach { w ->
-                    Text(w, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            } else {
+                SecretField(pw, { pw = it }, "Master password")
+                SecretField(pw2, { pw2 = it }, "Confirm master password", ImeAction.Done) { create() }
+            }
+
+            Text(
+                "${pwText.length} characters (12 or more required)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val strength = if (pwText.isBlank()) null else PasswordStrength.evaluate(pwText)
+            strength?.let { st ->
+                Text(
+                    "Strength: ${st.label}",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                st.warnings.forEach { w ->
+                    Text(w, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            Card(Modifier.fillMaxWidth()) {
+
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Maximum Argon2 protection", style = MaterialTheme.typography.titleMedium)
+                        Text("Maximum protection", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Makes every guess against your vault file far more expensive (128 MiB of memory and " +
-                                "4 passes instead of 64 MiB and 3). Cost: unlocking takes longer - several seconds on " +
-                                "slower phones - and very old, low-memory phones may not manage it. " +
-                                "You can change this later in Settings.",
-                            style = MaterialTheme.typography.bodySmall
+                            "Stronger Argon2 (128 MiB, 4 passes). Unlocking takes a few seconds longer; " +
+                                "very old phones may struggle. Changeable later in Settings.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(checked = maximum, onCheckedChange = { maximum = it })
                 }
             }
-            c.errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            c.errorMsg?.let { Text(it, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold) }
             Button(
-                onClick = { c.createVault(pw, pw2, maximum) },
+                onClick = { create() },
                 enabled = !c.busy,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().height(52.dp)
             ) { Text(if (c.busy) "Creating..." else "Create vault") }
             TextButton(onClick = { c.startImport() }, modifier = Modifier.fillMaxWidth()) {
                 Text("Restore from encrypted backup")
@@ -495,8 +708,18 @@ fun LockedScreen(c: VaultController) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             EnvBanner(c)
-            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.padding(8.dp))
+            Box(
+                Modifier.size(64.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary)
+            }
             Text("IronVault", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                "Enter your master password to unlock",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (countdown > 0) {
                 Text(
                     "Too many wrong attempts. Locked for $countdown s.",
@@ -536,10 +759,10 @@ fun LockedScreen(c: VaultController) {
                 onClick = { submit() },
                 enabled = !c.busy && typedPwReady && countdown == 0 &&
                     (!c.needsTypedSecretKey || sk.isNotEmpty()),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().height(52.dp)
             ) { Text(if (c.busy) "Unlocking..." else "Unlock") }
             if (bioReady && countdown == 0) {
-                OutlinedButton(onClick = { c.unlockWithBio() }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { c.unlockWithBio() }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
                     Text("Use biometrics")
                 }
             }
@@ -547,7 +770,7 @@ fun LockedScreen(c: VaultController) {
                 Text(
                     "YubiKey ready - hold the key flat against the BACK of the phone to unlock.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -587,12 +810,12 @@ fun HomeScreen(c: VaultController) {
                             Text(
                                 "HIDDEN",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier
                                     .padding(start = 8.dp)
                                     .border(
                                         1.dp,
-                                        MaterialTheme.colorScheme.error,
+                                        MaterialTheme.colorScheme.onSurface,
                                         MaterialTheme.shapes.small,
                                     )
                                     .padding(horizontal = 6.dp, vertical = 2.dp),
@@ -601,53 +824,55 @@ fun HomeScreen(c: VaultController) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { c.route = Route.Duplicates }) {
-                        Icon(Icons.AutoMirrored.Filled.List, "Find duplicates")
-                    }
-                    IconButton(onClick = { c.route = Route.Trash }) {
-                        BadgedBox(badge = { if (trashCount > 0) Badge { Text("$trashCount") } }) {
-                            Icon(Icons.Default.Delete, "Trash")
-                        }
-                    }
-                    Box {
-                        IconButton(onClick = { showSortMenu = true }) {
-                            Icon(Icons.Default.Menu, "Sort")
-                        }
-                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Title (A-Z)") },
-                                onClick = { sort = VaultQuery.Sort.TITLE_AZ; showSortMenu = false },
-                                trailingIcon = { if (sort == VaultQuery.Sort.TITLE_AZ) Icon(Icons.Default.Check, null) },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Title (Z-A)") },
-                                onClick = { sort = VaultQuery.Sort.TITLE_ZA; showSortMenu = false },
-                                trailingIcon = { if (sort == VaultQuery.Sort.TITLE_ZA) Icon(Icons.Default.Check, null) },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Recently updated") },
-                                onClick = { sort = VaultQuery.Sort.RECENT; showSortMenu = false },
-                                trailingIcon = { if (sort == VaultQuery.Sort.RECENT) Icon(Icons.Default.Check, null) },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Weakest first") },
-                                onClick = { sort = VaultQuery.Sort.WEAKEST; showSortMenu = false },
-                                trailingIcon = { if (sort == VaultQuery.Sort.WEAKEST) Icon(Icons.Default.Check, null) },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Oldest passwords first") },
-                                onClick = { sort = VaultQuery.Sort.PASSWORD_AGE; showSortMenu = false },
-                                trailingIcon = { if (sort == VaultQuery.Sort.PASSWORD_AGE) Icon(Icons.Default.Check, null) },
-                            )
-                        }
-                    }
                     IconButton(onClick = { c.lock() }) { Icon(Icons.Default.Lock, "Lock now") }
                     IconButton(onClick = { c.route = Route.Settings }) { Icon(Icons.Default.Settings, "Settings") }
+                    Box {
+                        IconButton(onClick = { showSortMenu = true }) {
+                            BadgedBox(badge = { if (trashCount > 0) Badge() }) {
+                                Icon(Icons.Default.MoreVert, "More")
+                            }
+                        }
+                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                            Text(
+                                "SORT BY",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            )
+                            listOf(
+                                VaultQuery.Sort.TITLE_AZ to "Title (A-Z)",
+                                VaultQuery.Sort.TITLE_ZA to "Title (Z-A)",
+                                VaultQuery.Sort.RECENT to "Recently updated",
+                                VaultQuery.Sort.WEAKEST to "Weakest first",
+                                VaultQuery.Sort.PASSWORD_AGE to "Oldest passwords first",
+                            ).forEach { (key, label) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = { sort = key; showSortMenu = false },
+                                    trailingIcon = { if (sort == key) Icon(Icons.Default.Check, null) },
+                                )
+                            }
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Find duplicates") },
+                                onClick = { showSortMenu = false; c.route = Route.Duplicates },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (trashCount > 0) "Trash ($trashCount)" else "Trash") },
+                                onClick = { showSortMenu = false; c.route = Route.Trash },
+                            )
+                        }
+                    }
                 }
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { c.route = Route.Edit(null) }) {
+            FloatingActionButton(
+                onClick = { c.route = Route.Edit(null) },
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                shape = CircleShape,
+            ) {
                 Icon(Icons.Default.Add, "Add item")
             }
         },
@@ -657,7 +882,9 @@ fun HomeScreen(c: VaultController) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("Search") },
+                placeholder = { Text("Search your vault") },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                shape = CircleShape,
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = if (LocalPrivateKeyboard.current) KeyboardType.Password else KeyboardType.Text
@@ -724,15 +951,28 @@ fun HomeScreen(c: VaultController) {
                 }
             }
             if (shown.isEmpty()) {
-                Text(
-                    if (c.entries.none { !it.isTrashed }) "Nothing here yet. Tap + to add a login or an authenticator code."
-                    else "No matches.",
-                    modifier = Modifier.padding(24.dp)
-                )
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Default.Lock, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.outline)
+                    Text(
+                        if (c.entries.none { !it.isTrashed }) "Your vault is empty" else "No matches",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        if (c.entries.none { !it.isTrashed }) "Tap + to add a login or an authenticator code."
+                        else "Try a different search or clear the filters.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
             LazyColumn(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(shown, key = { it.id }) { e -> EntryRow(c, e, now) }
             }
@@ -742,45 +982,58 @@ fun HomeScreen(c: VaultController) {
 
 @Composable
 fun EntryRow(c: VaultController, e: Entry, now: Long) {
-    Card(onClick = { c.route = Route.Detail(e.id) }, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Card(
+        onClick = { c.route = Route.Detail(e.id) },
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            LetterAvatar(e.title.ifBlank { e.username })
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(e.title.ifBlank { "(untitled)" }, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        e.title.ifBlank { "(untitled)" },
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                    )
                     if (e.favourite) {
                         Icon(
                             Icons.Default.Star, "Favourite",
-                            Modifier.padding(start = 4.dp).size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary,
+                            Modifier.padding(start = 4.dp).size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                 }
                 if (e.username.isNotBlank()) {
-                    Text(e.username, style = MaterialTheme.typography.bodyMedium)
-                }
-                if (e.tags.isNotEmpty()) {
                     Text(
-                        e.tags.joinToString(" ") { "#$it" },
+                        e.username,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                if (e.passkey != null || e.tags.isNotEmpty()) {
+                    Text(
+                        (listOfNotNull(if (e.passkey != null) "passkey" else null) + e.tags.map { "#$it" })
+                            .joinToString("  "),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
                     )
                 }
             }
-            if (e.passkey != null) {
-                Text(
-                    "passkey",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(end = 8.dp),
-                )
-            }
             if (e.hasTotp) {
                 if (c.totpLockOn && !c.totpUnlocked) {
-                    // separate lock for codes: only show that they exist
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
                             "Locked",
-                            style = MaterialTheme.typography.titleMedium,
+                            style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text("unlock in Settings", style = MaterialTheme.typography.labelSmall)
@@ -791,13 +1044,17 @@ fun EntryRow(c: VaultController, e: Entry, now: Long) {
                     val remaining = period - ((now / 1000) % period).toInt()
                     Column(
                         horizontalAlignment = Alignment.End,
-                        modifier = Modifier.clickable(enabled = code != null) { code?.let { c.copy("Code", it) } }
+                        modifier = Modifier
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable(enabled = code != null) { code?.let { c.copy("Code", it) } }
+                            .padding(4.dp)
                     ) {
                         Text(
                             code?.let { formatCode(it) } ?: "Invalid key",
                             style = MaterialTheme.typography.titleLarge,
                             fontFamily = FontFamily.Monospace,
-                            color = if (remaining <= 5) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                            fontWeight = if (remaining <= 5) FontWeight.Normal else FontWeight.Bold,
+                            color = if (remaining <= 5) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
                         )
                         Text("${remaining}s - tap to copy", style = MaterialTheme.typography.labelSmall)
                     }
@@ -860,7 +1117,7 @@ fun DetailScreen(c: VaultController, id: String) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (e.isTrashed) {
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             "This item is in the trash.",
@@ -886,7 +1143,7 @@ fun DetailScreen(c: VaultController, id: String) {
                 )
             }
             if (e.isNote) {
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Secure note", style = MaterialTheme.typography.labelMedium)
                         Text(e.notes.ifBlank { "(empty note)" })
@@ -895,7 +1152,7 @@ fun DetailScreen(c: VaultController, id: String) {
             } else {
                 if (e.hasTotp) {
                     if (c.totpLockOn && !c.totpUnlocked) {
-                        Card(Modifier.fillMaxWidth()) {
+                        Panel {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("One-time code", style = MaterialTheme.typography.labelMedium)
                                 Text(
@@ -911,7 +1168,7 @@ fun DetailScreen(c: VaultController, id: String) {
                         val code = c.totpCodeFor(e, now)
                         val period = e.totpPeriod.coerceIn(1, 3600)
                         val remaining = period - ((now / 1000) % period).toInt()
-                        Card(Modifier.fillMaxWidth()) {
+                        Panel {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("One-time code", style = MaterialTheme.typography.labelMedium)
                                 Text(
@@ -1025,7 +1282,7 @@ fun DetailScreen(c: VaultController, id: String) {
 
             // the passkey stored on this entry (created via Credential Manager, Android 14+)
             e.passkey?.let { pk ->
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Passkey", style = MaterialTheme.typography.labelMedium)
                         Text("For: ${pk.rpId.ifBlank { "?" }}", style = MaterialTheme.typography.bodyMedium)
@@ -1046,7 +1303,7 @@ fun DetailScreen(c: VaultController, id: String) {
 
             // attachments (stored encrypted inside the vault)
             if (e.attachments.isNotEmpty()) {
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Attachments", style = MaterialTheme.typography.labelMedium)
                         e.attachments.forEach { att ->
@@ -1075,7 +1332,7 @@ fun DetailScreen(c: VaultController, id: String) {
 
             // entry history: undo a bad edit
             if (e.history.isNotEmpty()) {
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("History", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
@@ -1548,7 +1805,7 @@ fun EditScreen(c: VaultController, id: String?) {
                     // ---- custom fields ----
                     Text("Custom fields", style = MaterialTheme.typography.titleSmall)
                     customFields.forEachIndexed { i, f ->
-                        Card(Modifier.fillMaxWidth()) {
+                        Panel {
                             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 PlainField("Label", f.label, { v -> customFields = customFields.toMutableList().also { it[i] = f.copy(label = v) } })
                                 if (f.hidden) {
@@ -1632,7 +1889,7 @@ fun TrashScreen(c: VaultController) {
                 Text("The trash is empty.")
             }
             trashed.forEach { e ->
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
@@ -1713,7 +1970,7 @@ fun DuplicatesScreen(c: VaultController) {
                 Text("No duplicates found. Everything looks unique.")
             }
             groups.forEach { group ->
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             group.reasons.joinToString(" · "),
@@ -1811,12 +2068,13 @@ fun SettingsScreen(c: VaultController) {
         Column(
             Modifier
                 .padding(pad)
-                .padding(16.dp)
+                .padding(horizontal = 16.dp, vertical = 8.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             EnvBanner(c)
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Unlock")
+            Panel {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Biometric unlock", style = MaterialTheme.typography.titleMedium)
@@ -1849,7 +2107,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Auto-lock")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Lock after inactivity", style = MaterialTheme.typography.titleMedium)
                     Text(
@@ -1876,7 +2135,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Ask for master password every", style = MaterialTheme.typography.titleMedium)
                     Text(
@@ -1901,7 +2160,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -1918,7 +2177,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("After too many wrong passwords", style = MaterialTheme.typography.titleMedium)
                     Text(
@@ -1946,7 +2205,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Encryption")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -1978,7 +2238,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Filling & passkeys")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -2023,7 +2284,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Vault")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Trash & organization", style = MaterialTheme.typography.titleMedium)
                     Text(
@@ -2059,7 +2321,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Hardware key")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -2083,7 +2346,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Passkeys (Android 14+)", style = MaterialTheme.typography.titleMedium)
                     Text(
@@ -2110,7 +2373,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Advanced protection")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Hidden partitions", style = MaterialTheme.typography.titleMedium)
                     if (!CoreGateway.available) {
@@ -2167,7 +2431,7 @@ fun SettingsScreen(c: VaultController) {
             }
 
             // ---------- burn code ----------
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Burn code (duress passphrase)", style = MaterialTheme.typography.titleMedium)
                     if (!CoreGateway.available) {
@@ -2209,7 +2473,8 @@ fun SettingsScreen(c: VaultController) {
             }
 
             // ---------- panic + paranoid environment + batch-3 posture ----------
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Panic & input")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Panic gestures", style = MaterialTheme.typography.titleMedium)
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2238,7 +2503,7 @@ fun SettingsScreen(c: VaultController) {
             }
 
             // ---------- batch 3: secure input + cold-boot + live integrity ----------
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Secure input & runtime checks", style = MaterialTheme.typography.titleMedium)
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2277,7 +2542,8 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Keys & health")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Secret Key", style = MaterialTheme.typography.titleMedium)
                     if (c.skEnabled) {
@@ -2302,7 +2568,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Password health", style = MaterialTheme.typography.titleMedium)
@@ -2315,7 +2581,7 @@ fun SettingsScreen(c: VaultController) {
                 }
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -2354,7 +2620,8 @@ fun SettingsScreen(c: VaultController) {
                 Text("Restore from encrypted backup")
             }
 
-            Card(Modifier.fillMaxWidth()) {
+            SectionLabel("Data")
+            Panel {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Move data between password managers", style = MaterialTheme.typography.titleMedium)
                     Text(
@@ -2510,12 +2777,14 @@ fun SettingsScreen(c: VaultController) {
                 TextButton(
                     enabled = !c.busy && h1.isNotEmpty() && h2.isNotEmpty(),
                     onClick = {
-                        val err = c.createHiddenPartition(h1, h2, c.maxArgon)
-                        if (err == null) {
-                            showHiddenCreate = false
-                            h1 = ""; h2 = ""; herr = null
-                        } else {
-                            herr = err
+                        herr = null
+                        c.createHiddenPartition(h1, h2, c.maxArgon) { err ->
+                            if (err == null) {
+                                showHiddenCreate = false
+                                h1 = ""; h2 = ""; herr = null
+                            } else {
+                                herr = err
+                            }
                         }
                     }
                 ) { Text(if (c.busy) "Working..." else "Create") }
@@ -2677,7 +2946,7 @@ fun KitScreen(c: VaultController, firstTime: Boolean) {
                     "password) to open a backup on a new phone.",
                 style = MaterialTheme.typography.bodyMedium
             )
-            Card(Modifier.fillMaxWidth()) {
+            Panel {
                 Column(Modifier.padding(16.dp)) {
                     Text("Secret Key", style = MaterialTheme.typography.labelMedium)
                     Text(
@@ -2798,7 +3067,7 @@ fun HealthScreen(c: VaultController) {
                 Text("Nothing found. Every password is unique, strong and recent.")
             }
             issues.forEach { issue ->
-                Card(Modifier.fillMaxWidth()) {
+                Panel {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(issue.title, style = MaterialTheme.typography.titleMedium)

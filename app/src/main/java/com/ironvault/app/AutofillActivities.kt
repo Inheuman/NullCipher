@@ -30,9 +30,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -75,7 +72,7 @@ class AutofillAuthActivity : FragmentActivity() {
         webDomain = intent.getStringExtra(AutofillContract.EXTRA_WEB_DOMAIN)?.takeIf { it.isNotBlank() }
 
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            NullTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     AutofillAuthScreen(c, usernameId, passwordId)
                 }
@@ -261,7 +258,7 @@ class AutofillSaveActivity : FragmentActivity() {
         val suggestedApps = appPackage.takeIf { it.isNotBlank() && webDomain == null }?.let { listOf(it) } ?: emptyList()
 
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            NullTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     AutofillSaveScreen(c, app, username, password, suggestedUrl, suggestedApps)
                 }

@@ -170,6 +170,10 @@ class VaultController(private val activity: FragmentActivity) {
     var envWarnings by mutableStateOf<List<String>>(emptyList())
         private set
 
+    /** Installed apps that can draw over other apps (shown by name; the banner opens the list). */
+    var overlayApps by mutableStateOf<List<Posture.OverlayApp>>(emptyList())
+        private set
+
     /** Paranoid mode: refuse to reveal secrets while a screen-reading accessibility service is on. */
     var paranoidOn by mutableStateOf(prefs.getBoolean("paranoid_env", false))
 
@@ -193,16 +197,8 @@ class VaultController(private val activity: FragmentActivity) {
     fun refreshEnvWatch() {
         val base = EnvWatch.report(activity).warnings(paranoidOn)
         val posture = Posture.probe(activity).warnings()
-        val overlays = Posture.overlayAppCount(activity)
-        val overlayWarn = if (overlays > 0) {
-            listOf(
-                "$overlays installed app(s) can draw over other apps - they could fake or " +
-                    "capture what you tap. Uninstall the ones you do not explicitly trust."
-            )
-        } else {
-            emptyList()
-        }
-        envWarnings = base + posture + overlayWarn + RuntimeIntegrity.check()
+        overlayApps = Posture.overlayApps(activity)
+        envWarnings = base + posture + RuntimeIntegrity.check()
     }
 
     fun updateParanoidEnv(on: Boolean) {
@@ -615,6 +611,11 @@ class VaultController(private val activity: FragmentActivity) {
         hasHiddenPartition = store.hasHiddenPartition()
         hasBurnCode = store.hasBurnCode()
         slotsVersion = store.slotsVersion()
+        // keep the locked-state passkey provider in sync (standard partition only, so the
+        // index can never hint that a hidden partition exists)
+        if (activePartition == "decoy" && store.isUnlocked()) {
+            PasskeyIndex.update(activity, entries)
+        }
     }
 
     /** Shared bookkeeping after any successful unlock (purge old trash, refresh the widget). */
@@ -991,32 +992,51 @@ class VaultController(private val activity: FragmentActivity) {
 
     // ---------- hidden partition (decoy + second password) ----------
 
-    /** Creates the hidden partition. Returns null on success, an error message otherwise. */
-    fun createHiddenPartition(pw: String, confirm: String, maximum: Boolean): String? {
-        if (busy) return "Another operation is still running."
-        passwordProblem(pw, confirm)?.let { return it }
-        if (!CoreGateway.available) return "The hidden partition needs the native Rust core."
-        if (activePartition != "decoy") return "Unlock the vault with the standard password first."
-        val sk = sessionSk ?: return "No Secret Key in this session."
+    /**
+     * Creates the hidden partition. The result arrives through [onDone] (null = success,
+     * otherwise a message for the dialog) because one check - "is this just the standard
+     * master password again?" - needs a full key derivation and so runs in the background.
+     *
+     * A hidden password equal to the standard one would make the standard unlock open the
+     * decoy layer first and the hidden partition could never be reached, so it is refused.
+     */
+    fun createHiddenPartition(pw: String, confirm: String, maximum: Boolean, onDone: (String?) -> Unit) {
+        if (busy) { onDone("Another operation is still running."); return }
+        passwordProblem(pw, confirm)?.let { onDone(it); return }
+        if (!CoreGateway.available) { onDone("The hidden partition needs the native Rust core."); return }
+        if (activePartition != "decoy") { onDone("Unlock the vault with the standard password first."); return }
+        val sk = sessionSk
+        if (sk == null) { onDone("No Secret Key in this session."); return }
         busy = true
         scope.launch {
+            var result: String? = null
             try {
                 val chars = pw.toCharArray()
-                val ok = withContext(Dispatchers.Default) {
-                    store.createHiddenPartition(chars, sk, maximum)
+                try {
+                    val sameAsMain = withContext(Dispatchers.Default) { store.verifyPassword(chars, sk) }
+                    if (sameAsMain) {
+                        result = "The hidden password must be different from your standard master password."
+                    } else {
+                        val ok = withContext(Dispatchers.Default) {
+                            store.createHiddenPartition(chars, sk, maximum)
+                        }
+                        if (ok) {
+                            reloadFromStore()
+                            toast("Hidden partition created - its password now opens a separate vault")
+                        } else {
+                            result = "Couldn't create the hidden partition."
+                        }
+                    }
+                } finally {
+                    chars.fill('\u0000')
                 }
-                chars.fill('\u0000')
-                if (ok) {
-                    reloadFromStore()
-                    toast("Hidden partition created - its password now opens a separate vault")
-                } else {
-                    toast("Couldn't create the hidden partition")
-                }
+            } catch (x: Exception) {
+                result = "Couldn't create the hidden partition."
             } finally {
                 busy = false
             }
+            onDone(result)
         }
-        return null
     }
 
     /** Removes THIS session's hidden partition (from the hidden session), or a legacy
@@ -1607,6 +1627,7 @@ class VaultController(private val activity: FragmentActivity) {
         File(yubiFile.path + ".tmp").delete()
         DeviceSecret.delete(skFile)
         HardenedPrefs.wipe(activity)
+        PasskeyIndex.clear(activity)
         prefs.edit().clear().apply()
         store.erase()
         sessionSk?.fill(0)

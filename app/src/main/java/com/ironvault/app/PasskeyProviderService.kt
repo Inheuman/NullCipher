@@ -97,6 +97,9 @@ class PasskeyProviderService : CredentialProviderService() {
                 return
             }
             val entries = mutableListOf<PublicKeyCredentialEntry>()
+            // Sites that really have a passkey in the vault (null = index not built yet,
+            // e.g. right after an update: fall back to offering the row, as before).
+            val known = PasskeyIndex.load(this)
             for (option in request.beginGetCredentialOptions) {
                 if (option !is BeginGetPublicKeyCredentialOption) continue
                 val rpId = try {
@@ -104,6 +107,8 @@ class PasskeyProviderService : CredentialProviderService() {
                 } catch (e: Exception) {
                     continue
                 }
+                // No saved passkey for this site -> do not show an IronVault row at all.
+                if (known != null && !PasskeyIndex.serves(known, rpId)) continue
                 val pi = PendingIntent.getActivity(
                     this,
                     1002,
@@ -122,7 +127,9 @@ class PasskeyProviderService : CredentialProviderService() {
                 )
             }
             if (entries.isEmpty()) {
-                callback.onError(GetCredentialUnknownException("no matching passkey provider option"))
+                // nothing to offer for this request: answer with an empty response so the
+                // system sheet simply doesn't list IronVault (instead of an error row)
+                callback.onResult(BeginGetCredentialResponse())
                 return
             }
             callback.onResult(

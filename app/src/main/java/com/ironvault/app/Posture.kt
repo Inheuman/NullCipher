@@ -89,24 +89,32 @@ object Posture {
         Report() // probe failed - report nothing rather than a false alarm
     }
 
-    /** Package visibility helper for the overlay-app probe (see EnvWatch). */
-    fun overlayAppCount(ctx: Context): Int = try {
+    /** An installed, non-system app that asks for "draw over other apps". */
+    data class OverlayApp(val label: String, val packageName: String)
+
+    /** The overlay-capable apps by name (sorted), for the banner and its app list. */
+    fun overlayApps(ctx: Context): List<OverlayApp> = try {
         val pm = ctx.packageManager
         val perm = android.Manifest.permission.SYSTEM_ALERT_WINDOW
         val self = ctx.packageName
-        var n = 0
-        val flags = PackageManager.GET_PERMISSIONS
-        for (app in pm.getInstalledPackages(flags)) {
+        val out = mutableListOf<OverlayApp>()
+        for (app in pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)) {
             if (app.packageName == self) continue
             val requested = app.requestedPermissions ?: continue
-            if (requested.contains(perm) &&
-                (app.applicationInfo?.flags?.and(ApplicationInfo.FLAG_SYSTEM) == 0)
-            ) {
-                n++
+            val info = app.applicationInfo ?: continue
+            if (requested.contains(perm) && (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0) {
+                val label = try {
+                    pm.getApplicationLabel(info).toString()
+                } catch (e: Exception) {
+                    app.packageName
+                }
+                out.add(OverlayApp(label.ifBlank { app.packageName }, app.packageName))
             }
         }
-        n
+        out.sortedBy { it.label.lowercase() }
     } catch (e: Exception) {
-        0
+        emptyList()
     }
+
+    fun overlayAppCount(ctx: Context): Int = overlayApps(ctx).size
 }
