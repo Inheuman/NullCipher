@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The classic, most widely audited RustCrypto release set (digest 0.10 family);
 # pinned together on purpose - sha1 is still on digest 0.10 upstream.
-argon2 = "0.5"
+argon2 = "0.6"
 aes-gcm = "0.10"
 hmac = "0.12"
 sha1 = "0.10"
