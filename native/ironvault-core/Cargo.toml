@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 # pinned together on purpose - sha1 is still on digest 0.10 upstream.
 argon2 = "0.5"
 aes-gcm = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 sha1 = "0.10"
 sha2 = "0.10"
 zeroize = "1"
