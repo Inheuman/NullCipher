@@ -150,7 +150,7 @@ dependencies {
     testImplementation("org.json:json:20231013")
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
     // UniFFI runtime for the native Rust core (com.ironvault.core bindings)
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     // ---- instrumented tests (androidTest) ----
     // Compose UI tests + a real emulator run in CI (connectedDebugAndroidTest):
