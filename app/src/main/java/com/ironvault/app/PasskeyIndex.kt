@@ -35,25 +35,22 @@ object PasskeyIndex {
     private const val FILE = "passkey_index.bin"
 
     /** What the provider learned: null = unknown (fail open), otherwise the site list. */
-    fun load(ctx: Context): Set<String>? = try {
-        val f = File(ctx.filesDir, FILE)
-        if (!f.exists()) {
-            null
-        } else {
+    fun load(ctx: Context): Set<String>? {
+        try {
+            val f = File(ctx.filesDir, FILE)
+            if (!f.exists()) return null
             val raw = f.readBytes()
-            if (raw.size < 13) {
-                null
-            } else {
-                val iv = raw.copyOfRange(0, 12)
-                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(Cipher.DECRYPT_MODE, key() ?: return null, GCMParameterSpec(128, iv))
-                val json = JSONObject(String(cipher.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8))
-                val arr = json.getJSONArray("rp")
-                (0 until arr.length()).map { arr.getString(it).lowercase() }.toSet()
-            }
+            if (raw.size < 13) return null
+            val secret = key() ?: return null
+            val iv = raw.copyOfRange(0, 12)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secret, GCMParameterSpec(128, iv))
+            val json = JSONObject(String(cipher.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8))
+            val arr = json.getJSONArray("rp")
+            return (0 until arr.length()).map { arr.getString(it).lowercase() }.toSet()
+        } catch (e: Exception) {
+            return null
         }
-    } catch (e: Exception) {
-        null
     }
 
     /** Rebuilds the index from the standard partition's entries. */
